@@ -46,7 +46,7 @@ it.each(['set.lance/', 'part.lance'])('opens %s on Schema without requesting row
 
 it('keeps the selected columns in the query key and each smaller request', async () => {
   query.mockReturnValue({ isPending: true })
-  const columns = JSON.stringify(['id', 'a,b'])
+  const columns = ['id', 'a,b']
   renderToStaticMarkup(
     <LanceDataPage fileKey="set.lance/" src="/set" totalRows={20} version={3} columns={columns} />,
   )
@@ -58,7 +58,7 @@ it('keeps the selected columns in the query key and each smaller request', async
   try {
     await queryFn({ signal: new AbortController().signal })
     expect(get.mock.calls.map(([, config]) => config?.params)).toEqual(
-      [10, 5].map(limit => expect.objectContaining({ columns, limit, version: 3 })),
+      [10, 5].map(limit => expect.objectContaining({ columns: JSON.stringify(columns), offset: 0, limit, version: 3 })),
     )
   } finally {
     get.mockRestore()

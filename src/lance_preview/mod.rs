@@ -310,19 +310,36 @@ async fn page(
       "offset exceeds dataset row count".into(),
     ));
   }
-  let columns: Vec<_> = schema
-    .fields
-    .iter()
-    .map(|field| {
-      let ty = field.data_type();
-      Column {
-        name: field.name.clone(),
-        data_type: ty.to_string(),
-        omitted: !projected(&ty),
-        nullable: field.nullable,
-      }
-    })
-    .collect();
+  let names = query
+    .columns
+    .as_deref()
+    .filter(|_| !query.schema_only)
+    .map(serde_json::from_str::<HashSet<String>>)
+    .transpose()
+    .map_err(|_| AppError::Unsupported("columns must be a JSON array of field names".into()))?;
+  let mut columns = Vec::new();
+  let mut fields = Vec::new();
+  for field in &schema.fields {
+    if names.as_ref().is_some_and(|n| !n.contains(&field.name)) {
+      continue;
+    }
+    let ty = field.data_type();
+    let omitted = !projected(&ty);
+    if !query.schema_only && !omitted {
+      fields.push(field.clone());
+    }
+    columns.push(Column {
+      name: field.name.clone(),
+      data_type: ty.to_string(),
+      omitted,
+      nullable: field.nullable,
+    });
+  }
+  if names.is_some_and(|n| n.is_empty() || n.len() != fields.len()) {
+    return Err(AppError::Unsupported(
+      "select one or more previewable columns".into(),
+    ));
+  }
   let mut result = DatasetPage {
     version,
     file_format,
@@ -339,19 +356,10 @@ async fn page(
   if query.schema_only {
     return Ok(result);
   }
-  let mut projection = schema.clone();
-  projection.fields.retain(|f| projected(&f.data_type()));
-  if let Some(raw) = query.columns {
-    let names: HashSet<String> = serde_json::from_str(&raw)
-      .map_err(|_| AppError::Unsupported("columns must be a JSON array of field names".into()))?;
-    projection.fields.retain(|f| names.contains(&f.name));
-    if names.is_empty() || projection.fields.len() != names.len() {
-      return Err(AppError::Unsupported(
-        "select one or more previewable columns".into(),
-      ));
-    }
-    result.columns.retain(|c| names.contains(&c.name));
-  }
+  let projection = lance::datatypes::Schema {
+    fields,
+    metadata: schema.metadata.clone(),
+  };
   let range = query.offset..end.min(total);
   let mut rows: Vec<Value> = if range.is_empty() || projection.fields.is_empty() {
     vec![json!({}); range.len()]

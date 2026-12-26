@@ -4,7 +4,7 @@ import { Link, Navigate, useSearchParams } from 'react-router-dom'
 
 import { apiClient, ApiError } from '@/api/client'
 import { getSidebarEntryRoute } from '@/lib/route-path'
-import { LanceRowTooLarge, readLancePage, type LanceCursor } from '@/lib/lance-page'
+import { lanceColumns, LanceRowTooLarge, readLancePage, type LanceCursor } from '@/lib/lance-page'
 import { encodeKey } from '@/lib/path'
 import { Alert, AlertDescription } from '@/components/ui/alert'
 import { Button } from '@/components/ui/button'
@@ -70,9 +70,7 @@ function DatasetPage({ storage, fileKey, src }: PreviewerProps) {
     </Alert>
   }
   const meta = query.data
-  const available = meta.columns.filter(c => !c.omitted).map(c => c.name)
-  const selected = new Set(available.filter(name => !selection || selection.has(name)))
-  const columns = selected.size === available.length ? undefined : JSON.stringify([...selected])
+  const { available, selected, columns } = lanceColumns(meta.columns, selection)
   return (
     <div className="flex min-h-0 flex-col gap-2 overflow-auto p-2">
       <div className="flex flex-wrap items-center gap-3">
@@ -119,7 +117,7 @@ function DatasetPage({ storage, fileKey, src }: PreviewerProps) {
 export function LanceDataPage({ storage, fileKey, src, version, totalRows, columns }: PreviewerProps & {
   version?: number
   totalRows: number
-  columns?: string
+  columns?: string[]
 }) {
   const [cursor, setCursor] = useState<LanceCursor>({ offset: 0, limit: 10, version })
   const physical = !fileKey.endsWith('/')
@@ -127,7 +125,10 @@ export function LanceDataPage({ storage, fileKey, src, version, totalRows, colum
     queryKey: ['lance', storage, fileKey, physical ? src : undefined, columns, cursor],
     queryFn: ({ signal }) => readLancePage(cursor, async (offset, limit) => {
       const { data } = await apiClient.get<Page>(`/api/lance/${encodeKey(fileKey)}`, {
-        params: { storage, physical: physical || undefined, offset, limit, version: cursor.version, columns },
+        params: {
+          storage, physical: physical || undefined, offset, limit,
+          version: cursor.version, columns: JSON.stringify(columns),
+        },
         signal,
       })
       return data
