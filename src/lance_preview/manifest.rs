@@ -57,6 +57,7 @@ pub(super) struct Window {
   pub total: usize,
   pub fragments: usize,
   pub start: usize,
+  incomplete: bool,
 }
 
 impl Window {
@@ -85,7 +86,7 @@ pub(super) async fn open(
   store: Arc<DatasetStore>,
   version: Option<u64>,
   range: Range<usize>,
-) -> Result<(Dataset, Option<Window>)> {
+) -> Result<(Dataset, Window)> {
   let storage = store.new_store(URI.parse()?, &Default::default()).await?;
   let base = Path::from("dataset");
   let location = match version {
@@ -102,7 +103,7 @@ pub(super) async fn open(
   };
   let registry = Arc::new(ObjectStoreRegistry::empty());
   registry.insert("memory", store.clone());
-  let mut builder = DatasetBuilder::from_uri(URI)
+  let builder = DatasetBuilder::from_uri(URI)
     .with_session(Arc::new(Session::new(0, 2 << 20, registry)))
     .with_version(location.version);
   let reader = storage.open(&location.path).await?;
@@ -110,23 +111,30 @@ pub(super) async fn open(
     Some(size) => size as usize,
     None => reader.size().await?,
   };
-  let mut window = None;
-  if size >= 20 {
-    let end = size - 16;
-    let footer = reader.get_range(end..size).await?;
-    let offset = offset(&footer, end)?;
-    let plan = if size > BLOCK {
-      sparse::lookup(&store, &location.path, offset..end, &range).await?
-    } else {
-      None
-    };
+  if size < 20 {
+    return Err(Error::io("truncated Lance manifest"));
+  }
+  let end = size - 16;
+  let plan = sparse::lookup(&store, &location.path, &range).await?;
+  // A single bounded range is enough for a small, unindexed snapshot.
+  let whole = plan.is_none() && size <= BLOCK && store.can_read(size);
+  let tail = reader
+    .get_range(if whole { 0..size } else { end..size })
+    .await?;
+  let offset = offset(&tail, end)?;
+  let (mut page, bytes) = if whole {
+    read(&mut &tail[offset..end], end - offset, end - offset, range).await?
+  } else {
     let (ranges, local) = if let Some(plan) = &plan {
       let start = plan.rows.start;
-      (plan.ranges.clone(), range.start - start..range.end - start)
+      (
+        plan.ranges(offset..end)?,
+        range.start - start..range.end - start,
+      )
     } else {
       ([offset..end, 0..0, 0..0], range)
     };
-    let len = ranges.iter().map(Range::len).sum::<usize>() - 4;
+    let len = ranges.iter().map(Range::len).sum();
     let mut streams = Vec::with_capacity(3);
     for r in ranges {
       if !r.is_empty() {
@@ -135,43 +143,103 @@ pub(super) async fn open(
     }
     let stream = stream::iter(streams).flatten().map_err(io::Error::other);
     let mut input = StreamReader::new(stream);
-    if input.read_u32_le().await? as usize != end - offset - 4 {
-      return Err(Error::io("invalid Lance manifest length"));
-    }
-    if let Some((mut page, bytes)) = select(&mut input, len, local, None).await? {
-      if let Some(plan) = plan {
-        plan.apply(&mut page).await?;
+    let (mut page, bytes) = read(&mut input, end - offset, len, local).await?;
+    if let Some(plan) = plan {
+      if page.incomplete {
+        return Err(Error::io("incomplete indexed Lance fragment"));
       }
-      builder = builder.with_serialized_manifest(&bytes)?;
-      window = Some(page);
+      plan.apply(&store, &location.path, &mut page).await?;
     }
-  }
+    (page, bytes)
+  };
+  let builder = builder.with_serialized_manifest(&bytes)?;
+  drop(bytes);
   let ds = builder.load().await?;
   if ds.manifest().version != location.version {
     return Err(Error::io("Lance snapshot version mismatch"));
   }
-  Ok((ds, window))
+  if !ds.manifest().base_paths.is_empty() {
+    return Err(Error::not_supported_source(
+      "external Lance base paths".into(),
+    ));
+  }
+  if page.incomplete {
+    page.total = page
+      .total
+      .checked_add(ds.count_rows(None).await?)
+      .ok_or_else(|| Error::io("Lance row count overflow"))?;
+  }
+  Ok((ds, page))
 }
 
-// Keep the wire representation of schema, feature flags and selected fragments.
-// A field may straddle reads. Leave oversized fields and legacy row counts to
-// the normal SDK loader, sharing the remaining budget and pinned version.
+// Sparse reads omit fragment blocks but retain the original length prefix.
+async fn read(
+  input: &mut (impl AsyncRead + Unpin),
+  full: usize,
+  len: usize,
+  range: Range<usize>,
+) -> Result<(Window, Vec<u8>)> {
+  if input.read_u32_le().await? as usize != full - 4 {
+    return Err(Error::io("invalid Lance manifest length"));
+  }
+  select(input, len - 4, range, None).await
+}
+
+fn field_key(bytes: &mut &[u8]) -> Result<(u32, encoding::WireType)> {
+  let key = encoding::decode_key(bytes)?;
+  if key.0 == 22 {
+    return Err(Error::not_supported_source(
+      "only flat Lance manifests are supported".into(),
+    ));
+  }
+  Ok(key)
+}
+
+// A length-delimited field can span multiple blocks. User metadata maps are
+// not displayed, so stream past large entries without retaining their payload.
+async fn extend_field(
+  input: &mut (impl AsyncRead + Unpin),
+  buf: &mut Vec<u8>,
+  remaining: &mut usize,
+  indexing: bool,
+) -> Result<usize> {
+  let mut rest = buf.as_slice();
+  let (tag, wire) = field_key(&mut rest)?;
+  encoding::check_wire_type(encoding::WireType::LengthDelimited, wire)?;
+  let size = prost::decode_length_delimiter(&mut rest)?;
+  let extra = size
+    .checked_sub(rest.len())
+    .filter(|n| *n > 0 && *n <= *remaining)
+    .ok_or_else(|| Error::io("invalid Lance field length"))?;
+  if matches!(tag, 5 | 19) || (indexing && tag != 2) {
+    let n = tokio::io::copy(&mut input.take(extra as u64), &mut tokio::io::sink()).await?;
+    if n != extra as u64 {
+      return Err(Error::io("truncated Lance field"));
+    }
+    *remaining -= extra;
+    return Ok(0);
+  }
+  buf.resize(BLOCK + extra, 0);
+  Ok(BLOCK)
+}
+
 pub(super) async fn select(
   input: &mut (impl AsyncRead + Unpin),
   len: usize,
   range: Range<usize>,
   mut index: Option<&mut sparse::Index>,
-) -> Result<Option<(Window, Vec<u8>)>> {
+) -> Result<(Window, Vec<u8>)> {
   let mut remaining = len;
   let mut page = Window::default();
   let mut selected = Vec::new();
+  let mut skipped = 0;
   let mut buf = vec![0; len.min(BLOCK)];
   let mut filled = 0;
   while remaining > 0 {
     if filled == BLOCK {
-      return Ok(None);
+      filled = extend_field(input, &mut buf, &mut remaining, index.is_some()).await?;
     }
-    let count = remaining.min(BLOCK - filled);
+    let count = remaining.min(buf.len() - filled);
     input.read_exact(&mut buf[filled..filled + count]).await?;
     remaining -= count;
     filled += count;
@@ -179,7 +247,7 @@ pub(super) async fn select(
     let mut rest = &buf[..filled];
     while !rest.is_empty() {
       let mut tail = rest;
-      let field = encoding::decode_key(&mut tail).and_then(|(tag, wire)| {
+      let field = field_key(&mut tail).and_then(|(tag, wire)| {
         let value = tail;
         encoding::skip_field(wire, tag, &mut tail, Default::default())?;
         Ok((tag, wire, value))
@@ -187,28 +255,32 @@ pub(super) async fn select(
       let (tag, wire, value) = match field {
         Ok(field) => field,
         Err(_) if remaining > 0 => break,
-        Err(e) => return Err(e.into()),
+        Err(e) => return Err(e),
       };
       let bytes = &rest[..rest.len() - tail.len()];
       rest = tail;
-      // A non-flat manifest has no inline fragments. Never report it as empty.
-      if tag == 22 {
-        return Err(Error::not_supported_source(
-          "only flat Lance manifests are supported".into(),
-        ));
-      }
-      // Manifest.fragments is repeated DataFragment (field 2).
       if tag == 2 {
         encoding::check_wire_type(encoding::WireType::LengthDelimited, wire)?;
-        let Some(rows) = FragmentRows::decode_length_delimited(value)?.count()? else {
-          return Ok(None);
-        };
+        let rows = FragmentRows::decode_length_delimited(value)?.count()?;
         if let Some(index) = index.as_deref_mut() {
+          if rows.is_none() {
+            return Err(Error::io("cannot index a fragment with unknown row count"));
+          }
           let end = len - remaining - rest.len();
           index.record(&page, end - bytes.len()..end)?;
         }
-        if !page.include(rows, &range)? {
-          continue;
+        if let Some(rows) = rows
+          && !page.incomplete
+        {
+          if !page.include(rows, &range)? {
+            skipped += rows;
+            continue;
+          }
+        } else {
+          // Keep the suffix so the SDK can count it without rereading the manifest.
+          page.incomplete = true;
+          page.total = skipped;
+          page.fragments += 1;
         }
       }
       if index.is_none() {
@@ -218,13 +290,36 @@ pub(super) async fn select(
     let consumed = filled - rest.len();
     buf.copy_within(consumed..filled, 0);
     filled -= consumed;
+    buf.truncate(BLOCK);
   }
-  Ok(Some((page, selected)))
+  Ok((page, selected))
 }
 
 #[cfg(test)]
 mod tests {
   use super::*;
+
+  #[tokio::test]
+  async fn fields_cross_block_boundaries_without_reopening_the_manifest() {
+    let mut bytes = Vec::new();
+    let mut expected = Vec::new();
+    for size in [BLOCK - 5, BLOCK, 2 * BLOCK] {
+      let field = vec![1; size];
+      encoding::bytes::encode(1, &field, &mut bytes);
+      encoding::bytes::encode(1, &field, &mut expected);
+      encoding::bytes::encode(5, &vec![0; BLOCK + 1], &mut bytes);
+    }
+    let (_, selected) = select(&mut bytes.as_slice(), bytes.len(), 0..0, None)
+      .await
+      .unwrap();
+    assert_eq!(selected, expected);
+    bytes.pop();
+    assert!(
+      select(&mut bytes.as_slice(), bytes.len(), 0..0, None)
+        .await
+        .is_err()
+    );
+  }
 
   #[tokio::test]
   async fn non_flat_layout_is_not_an_empty_snapshot() {
@@ -235,11 +330,11 @@ mod tests {
         .await
         .is_err()
     );
-    assert!(select(&mut &[][..], 0, 0..1, None).await.unwrap().is_some());
+    assert!(select(&mut &[][..], 0, 0..1, None).await.is_ok());
   }
 
   #[tokio::test]
-  async fn missing_counts_fall_back_but_corrupt_counts_and_truncation_fail() {
+  async fn missing_counts_use_the_sdk_but_corrupt_counts_and_truncation_fail() {
     let mut fragment = pb::DataFragment {
       physical_rows: 3,
       deletion_file: Some(pb::DeletionFile::default()),
@@ -251,7 +346,7 @@ mod tests {
       encoding::message::encode(2, &fragment, &mut bytes);
       let result = select(&mut bytes.as_slice(), bytes.len(), 0..1, None).await;
       if deleted == 0 {
-        assert!(result.unwrap().is_none());
+        assert!(result.unwrap().0.incomplete);
       } else {
         assert!(result.is_err());
       }

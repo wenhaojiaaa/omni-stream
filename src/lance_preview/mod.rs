@@ -282,17 +282,6 @@ async fn page(
     }
 
     let (ds, window) = opened.map_err(read_error)?;
-    if !ds.manifest().base_paths.is_empty() {
-      return Err(AppError::Unsupported("external Lance base paths".into()));
-    }
-    let window = match window {
-      Some(window) => window,
-      None => manifest::Window {
-        total: ds.count_rows(None).await.map_err(read_error)?,
-        fragments: ds.manifest().fragments.len(),
-        start: 0,
-      },
-    };
     Source::Dataset(Box::new(ds), window)
   };
   let (schema, total, version, file_format) = match &source {

@@ -1,13 +1,8 @@
 //! Offline, snapshot-specific offsets into a flat Manifest.fragments field.
 //! Each pair is (visible rows before the block, byte offset in the protobuf).
-use std::{
-  io::SeekFrom,
-  ops::Range,
-  path::{Path, PathBuf},
-  time::UNIX_EPOCH,
-};
+use std::{io::SeekFrom, ops::Range, path::Path};
 
-use anyhow::{Context, ensure};
+use anyhow::ensure;
 use bytes::{Buf, BufMut};
 use lance::{Error, Result};
 use object_store::{ObjectStoreExt, path::Path as ObjectPath};
@@ -21,39 +16,16 @@ use super::{
   manifest::{self, Window},
   store::DatasetStore,
 };
+use crate::storage::lance_index_name;
 
 const STRIDE: usize = 256;
 const MAX_SIZE: usize = 256 << 10;
+const POINT: usize = 2 * size_of::<u64>();
+const DIGEST: usize = 32;
+const TRAILER: usize = size_of::<u64>() + DIGEST;
+const MIN_SIZE: usize = 2 * POINT + TRAILER;
 
-// Lance versions are immutable. Also distinguish copies and replaced files at
-// the same path without reading the whole snapshot on every page.
-async fn name(path: &Path) -> std::io::Result<String> {
-  let path = fs::canonicalize(path).await?;
-  let meta = fs::metadata(&path).await?;
-  let mut hash = Sha256::new();
-  hash.update(b"omni-lance-v1");
-  hash.update(path.as_os_str().as_encoded_bytes());
-  hash.update(meta.len().to_le_bytes());
-  hash.update(
-    meta
-      .modified()?
-      .duration_since(UNIX_EPOCH)
-      .map_err(std::io::Error::other)?
-      .as_nanos()
-      .to_le_bytes(),
-  );
-  #[cfg(unix)]
-  {
-    use std::os::unix::fs::MetadataExt;
-    hash.update(meta.dev().to_le_bytes());
-    hash.update(meta.ino().to_le_bytes());
-    hash.update(meta.ctime().to_le_bytes());
-    hash.update(meta.ctime_nsec().to_le_bytes());
-  }
-  Ok(format!("{:x}.idx", hash.finalize()))
-}
-
-fn checksum(name: &str, data: &[u8]) -> [u8; 32] {
+fn checksum(name: &str, data: &[u8]) -> [u8; DIGEST] {
   Sha256::new()
     .chain_update(name)
     .chain_update(data)
@@ -73,7 +45,7 @@ impl Index {
       return Err(Error::io("non-contiguous Lance fragments"));
     }
     if page.fragments.is_multiple_of(STRIDE) {
-      if self.bytes.len() + 72 > MAX_SIZE {
+      if self.bytes.len() + MIN_SIZE > MAX_SIZE {
         return Err(Error::io("Lance sparse index too large"));
       }
       self.bytes.put_u64_le(page.total as u64);
@@ -101,7 +73,7 @@ pub(crate) async fn build_index(path: &Path, dir: &Path) -> anyhow::Result<()> {
         .is_some_and(|s| s == "_versions"),
     "expected a Lance _versions/*.manifest file"
   );
-  let key = name(&path).await?;
+  let key = lance_index_name(&path).await?;
   let mut file = fs::File::open(&path).await?;
   let end = file.seek(SeekFrom::End(-16)).await? as usize;
   let mut footer = vec![0; 16];
@@ -111,9 +83,7 @@ pub(crate) async fn build_index(path: &Path, dir: &Path) -> anyhow::Result<()> {
   let len = file.read_u32_le().await? as usize;
   ensure!(len == end - offset - 4, "invalid Lance manifest length");
   let mut index = Index::default();
-  let (page, _) = manifest::select(&mut file, len, 0..0, Some(&mut index))
-    .await?
-    .context("expected a flat manifest with known row counts")?;
+  let (page, _) = manifest::select(&mut file, len, 0..0, Some(&mut index)).await?;
   ensure!(page.fragments > 0, "no flat fragments to index");
   let mut data = index.bytes;
   data.put_u64_le(page.total as u64);
@@ -121,7 +91,7 @@ pub(crate) async fn build_index(path: &Path, dir: &Path) -> anyhow::Result<()> {
   data.put_u64_le(page.fragments as u64);
   data.extend_from_slice(&checksum(&key, &data));
   ensure!(
-    key == name(&path).await?,
+    key == lance_index_name(&path).await?,
     "manifest changed during indexing"
   );
 
@@ -140,9 +110,8 @@ pub(crate) async fn build_index(path: &Path, dir: &Path) -> anyhow::Result<()> {
 }
 
 pub(super) struct Plan {
-  file: PathBuf,
   key: String,
-  pub ranges: [Range<usize>; 3],
+  offsets: [usize; 4],
   pub rows: Range<usize>,
   fragments: usize,
   total: usize,
@@ -150,10 +119,31 @@ pub(super) struct Plan {
 }
 
 impl Plan {
-  pub async fn apply(self, page: &mut Window) -> Result<()> {
+  pub fn ranges(&self, body: Range<usize>) -> Result<[Range<usize>; 3]> {
+    let [start, first, after, stop] = self.offsets;
+    if stop > body.len() - 4 {
+      return Err(Error::io("invalid Lance sparse index"));
+    }
+    let base = body.start + 4;
+    Ok([
+      body.start..base + start,
+      base + first..base + after,
+      base + stop..body.end,
+    ])
+  }
+
+  pub async fn apply(
+    self,
+    store: &DatasetStore,
+    path: &ObjectPath,
+    page: &mut Window,
+  ) -> Result<()> {
     if page.total != self.rows.len()
       || page.fragments != self.count
-      || name(&self.file).await? != self.key
+      || store
+        .sidecar(path)
+        .await?
+        .is_none_or(|index| index.root != self.key)
     {
       return Err(Error::io("Lance sparse index does not match manifest"));
     }
@@ -166,15 +156,12 @@ impl Plan {
 
 pub(super) async fn lookup(
   store: &DatasetStore,
-  path: &ObjectPath,
-  body: Range<usize>,
+  manifest: &ObjectPath,
   range: &Range<usize>,
 ) -> Result<Option<Plan>> {
-  let Some((file, dir)) = store.backend.lance_index_paths(&store.key(path)?) else {
+  let Some(index) = store.sidecar(manifest).await? else {
     return Ok(None);
   };
-  let key = name(&file).await?;
-  let index = store.sidecar(dir, key.clone());
   let path = ObjectPath::from("selected-file");
   let size = match index.head(&path).await {
     Ok(meta) => meta.size,
@@ -182,28 +169,29 @@ pub(super) async fn lookup(
     Err(e) => return Err(e.into()),
   };
   let invalid = || Error::io("invalid Lance sparse index");
-  if !(72..=MAX_SIZE as u64).contains(&size) || !(size - 40).is_multiple_of(16) {
+  if !(MIN_SIZE as u64..=MAX_SIZE as u64).contains(&size)
+    || !(size as usize - TRAILER).is_multiple_of(POINT)
+  {
     return Err(invalid());
   }
   let bytes = index.get_range(&path, 0..size).await?;
   if bytes.len() != size as usize {
     return Err(invalid());
   }
-  let (data, digest) = bytes.split_at(bytes.len() - 32);
-  if checksum(&key, data) != digest {
+  let (data, digest) = bytes.split_at(bytes.len() - DIGEST);
+  if checksum(&index.root, data) != digest {
     return Err(invalid());
   }
-  let (pairs, mut tail) = data.split_at(data.len() - 8);
+  let (pairs, mut tail) = data.split_at(data.len() - size_of::<u64>());
   let fragments = tail.get_u64_le() as usize;
   let points: Vec<_> = pairs
-    .chunks_exact(16)
+    .chunks_exact(POINT)
     .map(|mut p| (p.get_u64_le() as usize, p.get_u64_le() as usize))
     .collect();
   let last = points.len() - 1;
   let (total, stop) = points[last];
   if fragments.div_ceil(STRIDE) != last
     || points[0].0 != 0
-    || stop > body.len() - 4
     || points
       .windows(2)
       .any(|p| p[0].0 > p[1].0 || p[0].1 >= p[1].1)
@@ -219,15 +207,9 @@ pub(super) async fn lookup(
       points.partition_point(|p| p.0 < range.end).min(last),
     )
   };
-  let base = body.start + 4;
   Ok(Some(Plan {
-    key,
-    file,
-    ranges: [
-      body.start..base + points[0].1,
-      base + points[first].1..base + points[after].1,
-      base + stop..body.end,
-    ],
+    key: index.root,
+    offsets: [points[0].1, points[first].1, points[after].1, stop],
     rows: points[first].0..points[after].0,
     count: (after * STRIDE).min(fragments) - first * STRIDE,
     total,

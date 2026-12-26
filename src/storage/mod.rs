@@ -3,6 +3,11 @@ pub mod factory;
 pub mod local;
 pub mod s3;
 
+#[cfg(feature = "lance")]
+pub(crate) use local::lance_index_name;
+#[cfg(feature = "lance")]
+pub type LanceIndex = (String, std::sync::Arc<dyn StorageBackend>);
+
 use std::pin::Pin;
 
 use async_trait::async_trait;
@@ -84,10 +89,10 @@ pub struct ListResult {
 
 #[async_trait]
 pub trait StorageBackend: Send + Sync {
-  /// Optional local snapshot and external index directory for a scoped manifest.
+  /// Snapshot-specific index key and its read-only storage, when configured.
   #[cfg(feature = "lance")]
-  fn lance_index_paths(&self, _key: &str) -> Option<(std::path::PathBuf, &std::path::Path)> {
-    None
+  async fn lance_index(&self, _root: &str, _key: &str) -> Result<Option<LanceIndex>, AppError> {
+    Ok(None)
   }
 
   /// Check a dataset member before opening it. Object-storage keys have no

@@ -157,7 +157,12 @@ pub async fn create_registry(cfg: &Config) -> anyhow::Result<BackendRegistry> {
     // succeeds, and both NamedBackend and InvalidStorageEntry carry them.
     let details = extract_details(entry);
 
-    match build_one(entry).await {
+    let backend = async {
+      #[cfg(feature = "lance")]
+      validate_lance_indexes(entry, cfg)?;
+      build_one(entry).await
+    };
+    match backend.await {
       Ok(backend) => {
         backends.insert(
           entry.name.clone(),
@@ -264,6 +269,37 @@ pub(crate) async fn build_one(entry: &StorageConfig) -> anyhow::Result<Arc<dyn S
   Ok(backend)
 }
 
+// The index store is private to the reader. Check it once when registering
+// storage (and for config check), not on every disposable worker startup.
+#[cfg(feature = "lance")]
+pub(crate) fn validate_lance_indexes(entry: &StorageConfig, cfg: &Config) -> anyhow::Result<()> {
+  let Some(dir) = entry
+    .local
+    .as_ref()
+    .and_then(|local| local.lance_index_dir.as_deref())
+  else {
+    return Ok(());
+  };
+  if !dir.is_absolute() {
+    bail!("storage '{}': lance_index_dir must be absolute", entry.name);
+  }
+  validate_local_root(dir)
+    .with_context(|| format!("invalid lance_index_dir for storage '{}'", entry.name))?;
+  let dir = std::fs::canonicalize(dir)?;
+  for local in cfg.storages.iter().filter_map(|s| s.local.as_ref()) {
+    if let Ok(root) = std::fs::canonicalize(&local.root_path)
+      && dir.starts_with(&root)
+    {
+      bail!(
+        "storage '{}': lance_index_dir must be outside storage root {}",
+        entry.name,
+        root.display()
+      );
+    }
+  }
+  Ok(())
+}
+
 /// Verify that `root_path` exists, is a directory, and is readable by the
 /// current process. The backend itself is read-only (no write paths through
 /// `StorageBackend`), so a read-only mount, snapshot, or directory the
@@ -304,6 +340,27 @@ mod tests {
     ));
     std::fs::create_dir_all(&dir).unwrap();
     dir
+  }
+
+  #[cfg(feature = "lance")]
+  #[test]
+  fn lance_indexes_require_a_private_directory() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("storage");
+    let indexes = temp.path().join("indexes");
+    let file = temp.path().join("file");
+    std::fs::create_dir(&root).unwrap();
+    std::fs::create_dir(&indexes).unwrap();
+    std::fs::write(&file, "").unwrap();
+    let mut cfg = Config::for_local_root(root.clone(), None).unwrap();
+    let mut check = |path| {
+      cfg.storages[0].local.as_mut().unwrap().lance_index_dir = Some(path);
+      validate_lance_indexes(&cfg.storages[0], &cfg)
+    };
+    for path in [root, file, "relative".into(), temp.path().join("missing")] {
+      assert!(check(path).is_err());
+    }
+    check(indexes).unwrap();
   }
 
   #[test]

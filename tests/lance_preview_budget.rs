@@ -15,22 +15,13 @@ async fn preview(
   columns: Option<&str>,
   limits: serde_json::Value,
 ) -> std::process::Output {
-  worker(
-    root,
+  read_page(
+    json!({"root_path":root}),
     key,
     json!({"physical":physical,"limit":1,"columns":columns}),
     limits,
   )
   .await
-}
-
-async fn worker(
-  root: &Path,
-  key: &str,
-  query: serde_json::Value,
-  limits: serde_json::Value,
-) -> std::process::Output {
-  read_page(json!({"root_path":root}), key, query, limits).await
 }
 
 async fn read_page(
@@ -82,32 +73,82 @@ async fn large_manifest_pages_keep_logical_offsets_and_the_original_snapshot() {
   let original = ds.manifest().fragments[0].clone();
   ds.delete("name = 'b'").await.unwrap();
 
-  // Reuse one tiny data file. The full fragment array alone exceeds 4 MiB.
+  let store = ds.object_store(None).await.unwrap();
+  let snapshot = root
+    .path()
+    .join(key)
+    .join("_versions")
+    .join(ds.manifest_location().path.filename().unwrap());
+  let indexes = tempfile::tempdir().unwrap();
+  let build = |dir: &Path| {
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_omni-stream"));
+    cmd.arg("lance-index").arg(&snapshot).arg(dir);
+    cmd
+  };
+  let local = json!({"root_path":root.path(), "lance_index_dir":indexes.path()});
+  let plain = json!({"root_path":root.path()});
   let mut manifest = ds.manifest().clone();
-  Arc::make_mut(&mut manifest.fragments).extend((1..25_000).map(|id| {
+  let publish = async |m: &mut lance_table::format::Manifest| {
+    m.update_max_fragment_id();
+    write_manifest_file_to_path(&store, m, None, &ds.manifest_location().path, None)
+      .await
+      .unwrap();
+  };
+  let fragment = |id| {
     let mut fragment = original.clone();
     fragment.id = id;
     fragment
-  }));
-  manifest.update_max_fragment_id();
-  let store = ds.object_store(None).await.unwrap();
-  write_manifest_file_to_path(
-    &store,
-    &mut manifest,
-    None,
-    &ds.manifest_location().path,
-    None,
-  )
-  .await
-  .unwrap();
+  };
 
+  // A small manifest can still need an index under a tight read budget.
+  Arc::make_mut(&mut manifest.fragments).extend((1..128).map(fragment));
+  publish(&mut manifest).await;
+  assert!(snapshot.metadata().unwrap().len() < 64 << 10);
+  let schema = json!({"version":2, "schema_only":true});
+  let budget = json!({"max_read_bytes":4096});
+  let out = read_page(plain.clone(), key, schema.clone(), budget.clone()).await;
+  assert_eq!(&out.stdout[..2], &413_u16.to_be_bytes());
+  assert!(build(indexes.path()).status().await.unwrap().success());
+  let out = read_page(local.clone(), key, schema, budget).await;
+  assert_eq!(&out.stdout[..2], &200_u16.to_be_bytes());
+
+  // An unknown count after a skipped prefix and a visible fragment must
+  // preserve both the logical start and the original snapshot total.
+  Arc::make_mut(&mut manifest.fragments)[2].physical_rows = None;
+  manifest
+    .schema
+    .metadata
+    .insert("notes".into(), "x".repeat(70 << 10));
+  publish(&mut manifest).await;
+  let out = read_page(
+    plain.clone(),
+    key,
+    json!({"version":2,"offset":4,"limit":3}),
+    json!({"max_read_bytes":128 << 10}),
+  )
+  .await;
+  assert_eq!(&out.stdout[..2], &200_u16.to_be_bytes());
+  let page: serde_json::Value = serde_json::from_slice(&out.stdout[2..]).unwrap();
+  assert_eq!(page["total"], 383);
+  assert_eq!(
+    page["rows"],
+    json!([{"name":"c"},{"name":"a"},{"name":"b"}])
+  );
+  let out = build(indexes.path()).output().await.unwrap();
+  assert!(!out.status.success());
+  assert!(String::from_utf8_lossy(&out.stderr).contains("unknown row count"));
+
+  // Reuse one tiny data file. The full fragment array alone exceeds 4 MiB.
+  manifest = ds.manifest().clone();
+  Arc::make_mut(&mut manifest.fragments).extend((1..25_000).map(fragment));
+  publish(&mut manifest).await;
   for (offset, rows) in [
     (1, json!([{"name":"c"}, {"name":"a"}, {"name":"b"}])),
     (74_998, json!([{"name":"c"}])),
     (74_999, json!([])),
   ] {
     let query = json!({"version":2, "offset":offset, "limit":3, "columns":"[\"name\"]"});
-    let output = worker(root.path(), key, query, json!({})).await;
+    let output = read_page(plain.clone(), key, query, json!({})).await;
     assert!(output.status.success());
     assert_eq!(&output.stdout[..2], &200_u16.to_be_bytes());
     let page: serde_json::Value = serde_json::from_slice(&output.stdout[2..]).unwrap();
@@ -117,20 +158,15 @@ async fn large_manifest_pages_keep_logical_offsets_and_the_original_snapshot() {
     assert_eq!(page["offset"], offset);
     assert_eq!(page["rows"], rows);
   }
-  let limited = worker(root.path(), key, json!({}), json!({"max_read_bytes":65536})).await;
+  let limited = read_page(
+    json!({"root_path":root.path()}),
+    key,
+    json!({}),
+    json!({"max_read_bytes":65536}),
+  )
+  .await;
   assert_eq!(&limited.stdout[..2], &413_u16.to_be_bytes());
 
-  let indexes = tempfile::tempdir().unwrap();
-  let snapshot = root
-    .path()
-    .join(key)
-    .join("_versions")
-    .join(ds.manifest_location().path.filename().unwrap());
-  let build = |dir: &Path| {
-    let mut cmd = Command::new(env!("CARGO_BIN_EXE_omni-stream"));
-    cmd.arg("lance-index").arg(&snapshot).arg(dir);
-    cmd
-  };
   assert!(
     !build(snapshot.parent().unwrap())
       .output()
@@ -145,13 +181,8 @@ async fn large_manifest_pages_keep_logical_offsets_and_the_original_snapshot() {
     "{:?}",
     String::from_utf8_lossy(&out.stderr)
   );
-  let index = std::fs::read_dir(indexes.path())
-    .unwrap()
-    .next()
-    .unwrap()
-    .unwrap()
-    .path();
-  let local = json!({"root_path":root.path(), "lance_index_dir":indexes.path()});
+  let name = String::from_utf8(out.stdout).unwrap();
+  let index = indexes.path().join(name.split_whitespace().next().unwrap());
   let indexed = |offset, budget| {
     read_page(
       local.clone(),

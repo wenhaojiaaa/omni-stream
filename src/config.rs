@@ -743,6 +743,10 @@ impl Config {
     cfg
       .validate()
       .with_context(|| format!("validate config: {}", path.display()))?;
+    #[cfg(feature = "lance")]
+    for storage in &cfg.storages {
+      crate::storage::factory::validate_lance_indexes(storage, &cfg)?;
+    }
     Ok(cfg)
   }
 

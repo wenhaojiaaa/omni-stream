@@ -112,9 +112,41 @@ impl ListingCache {
   }
 }
 
+#[cfg(feature = "lance")]
+// Lance versions are immutable. Also distinguish copies and replaced files at
+// the same path without reading the whole snapshot on every page.
+pub(crate) async fn lance_index_name(path: &Path) -> std::io::Result<String> {
+  use sha2::{Digest, Sha256};
+  use std::time::UNIX_EPOCH;
+
+  let path = fs::canonicalize(path).await?;
+  let meta = fs::metadata(&path).await?;
+  let mut hash = Sha256::new();
+  hash.update(b"omni-lance-v1");
+  hash.update(path.as_os_str().as_encoded_bytes());
+  hash.update(meta.len().to_le_bytes());
+  hash.update(
+    meta
+      .modified()?
+      .duration_since(UNIX_EPOCH)
+      .map_err(std::io::Error::other)?
+      .as_nanos()
+      .to_le_bytes(),
+  );
+  #[cfg(unix)]
+  {
+    use std::os::unix::fs::MetadataExt;
+    hash.update(meta.dev().to_le_bytes());
+    hash.update(meta.ino().to_le_bytes());
+    hash.update(meta.ctime().to_le_bytes());
+    hash.update(meta.ctime_nsec().to_le_bytes());
+  }
+  Ok(format!("{:x}.idx", hash.finalize()))
+}
+
 pub struct LocalFsBackend {
   #[cfg(feature = "lance")]
-  lance_index_dir: Option<PathBuf>,
+  lance_indexes: Option<Arc<dyn StorageBackend>>,
   root: PathBuf,
   follow_symlinks: bool,
   hide_dot_entries: bool,
@@ -126,7 +158,7 @@ impl LocalFsBackend {
     Self {
       root: root.into(),
       #[cfg(feature = "lance")]
-      lance_index_dir: None,
+      lance_indexes: None,
       follow_symlinks,
       hide_dot_entries,
       cache: Arc::new(ListingCache::default()),
@@ -135,7 +167,8 @@ impl LocalFsBackend {
 
   #[cfg(feature = "lance")]
   pub(super) fn with_lance_index_dir(mut self, path: Option<PathBuf>) -> Self {
-    self.lance_index_dir = path;
+    self.lance_indexes =
+      path.map(|dir| Arc::new(Self::new(dir, false, true)) as Arc<dyn StorageBackend>);
     self
   }
 
@@ -494,9 +527,17 @@ fn temp_name() -> String {
 #[async_trait]
 impl StorageBackend for LocalFsBackend {
   #[cfg(feature = "lance")]
-  fn lance_index_paths(&self, key: &str) -> Option<(PathBuf, &Path)> {
-    let dir = self.lance_index_dir.as_deref()?;
-    Some((self.resolve(key).ok()?, dir))
+  async fn lance_index(
+    &self,
+    root: &str,
+    key: &str,
+  ) -> Result<Option<super::LanceIndex>, AppError> {
+    let Some(indexes) = &self.lance_indexes else {
+      return Ok(None);
+    };
+    self.check_read_scope(root, key).await?;
+    let name = lance_index_name(&self.resolve(key)?).await?;
+    Ok(Some((name, indexes.clone())))
   }
 
   #[cfg(feature = "lance")]
