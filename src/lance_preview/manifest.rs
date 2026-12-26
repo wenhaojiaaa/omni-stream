@@ -195,8 +195,13 @@ fn field_key(bytes: &mut &[u8]) -> Result<(u32, encoding::WireType)> {
   Ok(key)
 }
 
-// A length-delimited field can span multiple blocks. User metadata maps are
-// not displayed, so stream past large entries without retaining their payload.
+// Preview needs the field definitions (including their metadata), but neither
+// top-level schema_metadata nor table_metadata, regardless of entry size.
+fn skip_field(tag: u32, indexing: bool) -> bool {
+  matches!(tag, 5 | 19) || (indexing && tag != 2)
+}
+
+// A length-delimited field can span multiple blocks.
 async fn extend_field(
   input: &mut (impl AsyncRead + Unpin),
   buf: &mut Vec<u8>,
@@ -211,7 +216,7 @@ async fn extend_field(
     .checked_sub(rest.len())
     .filter(|n| *n > 0 && *n <= *remaining)
     .ok_or_else(|| Error::io("invalid Lance field length"))?;
-  if matches!(tag, 5 | 19) || (indexing && tag != 2) {
+  if skip_field(tag, indexing) {
     let n = tokio::io::copy(&mut input.take(extra as u64), &mut tokio::io::sink()).await?;
     if n != extra as u64 {
       return Err(Error::io("truncated Lance field"));
@@ -259,6 +264,9 @@ pub(super) async fn select(
       };
       let bytes = &rest[..rest.len() - tail.len()];
       rest = tail;
+      if skip_field(tag, index.is_some()) {
+        continue;
+      }
       if tag == 2 {
         encoding::check_wire_type(encoding::WireType::LengthDelimited, wire)?;
         let rows = FragmentRows::decode_length_delimited(value)?.count()?;
@@ -307,7 +315,9 @@ mod tests {
       let field = vec![1; size];
       encoding::bytes::encode(1, &field, &mut bytes);
       encoding::bytes::encode(1, &field, &mut expected);
-      encoding::bytes::encode(5, &vec![0; BLOCK + 1], &mut bytes);
+      for tag in [5, 19] {
+        encoding::bytes::encode(tag, &field, &mut bytes);
+      }
     }
     let (_, selected) = select(&mut bytes.as_slice(), bytes.len(), 0..0, None)
       .await

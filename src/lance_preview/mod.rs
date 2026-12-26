@@ -16,7 +16,11 @@ use axum::{
   response::{IntoResponse, Response},
 };
 use futures::{StreamExt, TryStreamExt, stream};
-use lance_file::reader::{FileReader, FileReaderOptions};
+use lance::datatypes::Schema;
+use lance_file::{
+  reader::{FileReader, FileReaderOptions},
+  versions,
+};
 use lance_io::{
   ReadBatchParams,
   object_store::ObjectStoreProvider,
@@ -179,6 +183,40 @@ fn projected(ty: &DataType) -> bool {
   }
 }
 
+fn preview_columns(schema: &Schema, query: &PageQuery) -> Result<(Vec<Column>, Schema), AppError> {
+  let names = query
+    .columns
+    .as_deref()
+    .filter(|_| !query.schema_only)
+    .map(serde_json::from_str::<HashSet<String>>)
+    .transpose()
+    .map_err(|_| AppError::Unsupported("columns must be a JSON array of field names".into()))?;
+  let mut columns = Vec::new();
+  let mut projection = Schema::default();
+  for field in &schema.fields {
+    if names.as_ref().is_some_and(|n| !n.contains(&field.name)) {
+      continue;
+    }
+    let ty = field.data_type();
+    let omitted = !projected(&ty);
+    if !query.schema_only && !omitted {
+      projection.fields.push(field.clone());
+    }
+    columns.push(Column {
+      name: field.name.clone(),
+      data_type: ty.to_string(),
+      omitted,
+      nullable: field.nullable,
+    });
+  }
+  if names.is_some_and(|n| n.is_empty() || n.len() != projection.fields.len()) {
+    return Err(AppError::Unsupported(
+      "select one or more previewable columns".into(),
+    ));
+  }
+  Ok((columns, projection))
+}
+
 async fn page(
   backend: Arc<dyn StorageBackend>,
   root: &str,
@@ -219,7 +257,7 @@ async fn page(
     }
   };
   let mut file_size = None;
-  let source = if query.physical {
+  let mut source = if query.physical {
     if query.version.is_some() {
       return Err(AppError::Unsupported(
         "physical files have no snapshot version".into(),
@@ -299,36 +337,7 @@ async fn page(
       "offset exceeds dataset row count".into(),
     ));
   }
-  let names = query
-    .columns
-    .as_deref()
-    .filter(|_| !query.schema_only)
-    .map(serde_json::from_str::<HashSet<String>>)
-    .transpose()
-    .map_err(|_| AppError::Unsupported("columns must be a JSON array of field names".into()))?;
-  let mut columns = Vec::new();
-  let mut fields = Vec::new();
-  for field in &schema.fields {
-    if names.as_ref().is_some_and(|n| !n.contains(&field.name)) {
-      continue;
-    }
-    let ty = field.data_type();
-    let omitted = !projected(&ty);
-    if !query.schema_only && !omitted {
-      fields.push(field.clone());
-    }
-    columns.push(Column {
-      name: field.name.clone(),
-      data_type: ty.to_string(),
-      omitted,
-      nullable: field.nullable,
-    });
-  }
-  if names.is_some_and(|n| n.is_empty() || n.len() != fields.len()) {
-    return Err(AppError::Unsupported(
-      "select one or more previewable columns".into(),
-    ));
-  }
+  let (columns, mut projection) = preview_columns(schema, &query)?;
   let mut result = DatasetPage {
     version,
     file_format,
@@ -345,16 +354,25 @@ async fn page(
   if query.schema_only {
     return Ok(result);
   }
-  let projection = lance::datatypes::Schema {
-    fields,
-    metadata: schema.metadata.clone(),
-  };
   let range = query.offset..end.min(total);
   let mut rows: Vec<Value> = if range.is_empty() || projection.fields.is_empty() {
     vec![json!({}); range.len()]
   } else {
+    // Lance treats backticks as path syntax. Use field IDs as temporary names
+    // only in this request's in-memory snapshot, then restore the Arrow names.
+    let mut original_schema = None;
+    if let Source::Dataset(ds, _) = &mut source
+      && ds.schema().fields.iter().any(|f| f.name.contains('`'))
+    {
+      original_schema = Some(Arc::new(arrow_schema::Schema::from(&projection)));
+      let fields = &mut Arc::make_mut(&mut ds.manifest).schema.fields;
+      for field in fields.iter_mut().chain(&mut projection.fields) {
+        field.name = format!("f{}", field.id);
+      }
+    }
     let mut batches = match &source {
       Source::Dataset(ds, window) => {
+        let projection = Arc::new(projection);
         // take() materializes every requested row. Decode successive rows on
         // demand so an over-budget page can stop before fetching its tail.
         stream::iter(range)
@@ -366,13 +384,16 @@ async fn page(
           .boxed()
       }
       Source::File(f) => {
-        let names = projection
-          .fields
-          .iter()
-          .map(|v| v.name.as_str())
-          .collect::<Vec<_>>();
+        // Resolve physical columns by ID so literal names are never parsed as paths.
+        let (ids, indices) = versions::data_file_columns(f.version(), f.schema());
+        let mapping = ids
+          .into_iter()
+          .zip(indices)
+          .filter(|(_, index)| *index >= 0)
+          .map(|(id, index)| (id as u32, index as u32))
+          .collect();
         let projection =
-          lance_file::versions::reader_projection_from_column_names(f.version(), schema, &names)
+          versions::reader_projection_from_field_ids(f.version(), &projection, &mapping)
             .map_err(read_error)?;
         f.read_stream_projected(
           ReadBatchParams::Range(range),
@@ -402,6 +423,12 @@ async fn page(
       if batch.get_array_memory_size() > limits.max_display_bytes {
         return Err(over_limit(limits.max_display_bytes as u64, "display limit"));
       }
+      let batch = if let Some(schema) = &original_schema {
+        arrow_array::RecordBatch::try_new(schema.clone(), batch.columns().to_vec())
+          .map_err(write_error)?
+      } else {
+        batch
+      };
       budget::format_output(|| writer.write(&batch)).map_err(write_error)?;
     }
     budget::format_output(|| writer.finish()).map_err(write_error)?;
@@ -484,6 +511,42 @@ mod tests {
       .await
       .unwrap();
     assert!(matches!(read().await, Err(AppError::InvalidModel(_))));
+  }
+
+  #[tokio::test]
+  async fn column_names_are_literals_in_both_readers() {
+    use crate::storage::local::LocalFsBackend;
+    use arrow_array::{Int64Array, RecordBatch, RecordBatchIterator};
+
+    let root = tempfile::tempdir().unwrap();
+    let batch = RecordBatch::try_from_iter([
+      ("price", Arc::new(Int64Array::from(vec![11])) as _),
+      ("`price`", Arc::new(Int64Array::from(vec![22])) as _),
+    ])
+    .unwrap();
+    let schema = batch.schema();
+    let reader = RecordBatchIterator::new([Ok(batch)], schema);
+    let key = "names.lance";
+    let ds = lance::Dataset::write(reader, root.path().join(key).to_str().unwrap(), None)
+      .await
+      .unwrap();
+    let file = format!("{key}/data/{}", ds.manifest().fragments[0].files[0].path);
+    let storage = Arc::new(LocalFsBackend::new(root.path(), false, true));
+    for (path, physical) in [(key, false), (file.as_str(), true)] {
+      for (name, value) in [("price", 11), ("`price`", 22)] {
+        let query = PageQuery {
+          physical,
+          columns: Some(json!([name]).to_string()),
+          ..Default::default()
+        };
+        let result = page(storage.clone(), path, query, LanceConfig::default())
+          .await
+          .unwrap();
+        assert_eq!(result.columns.len(), 1);
+        assert_eq!(result.columns[0].name, name);
+        assert_eq!(result.rows, [json!({(name): value})]);
+      }
+    }
   }
 
   #[tokio::test]

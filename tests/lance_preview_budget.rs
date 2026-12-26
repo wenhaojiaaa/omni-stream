@@ -55,11 +55,48 @@ async fn read_page(
 }
 
 #[tokio::test]
-async fn large_manifest_pages_keep_logical_offsets_and_the_original_snapshot() {
+async fn lance_environment_limits_override_the_file() {
+  let root = tempfile::tempdir().unwrap();
+  let file = root.path().join("config.toml");
+  std::fs::write(
+    &file,
+    r#"
+[lance]
+max_read_bytes = 1024
+max_decode_bytes = 1024
+max_display_bytes = 1024
+[[storages]]
+name = "test"
+type = "local"
+local = { root_path = "." }
+"#,
+  )
+  .unwrap();
+
+  // This subcommand loads the runtime config without starting a server.
+  for kind in ["READ", "DECODE", "DISPLAY"] {
+    let out = Command::new(env!("CARGO_BIN_EXE_omni-stream"))
+      .args(["cache", "--help"])
+      .env("OMNI_CONFIG", &file)
+      .env(format!("OMNI_LANCE_MAX_{kind}_BYTES"), "0")
+      .output()
+      .await
+      .unwrap();
+    assert!(!out.status.success());
+    assert!(String::from_utf8_lossy(&out.stderr).contains("lance.max_read_bytes"));
+  }
+}
+
+const KEY: &str = "large.lance";
+
+// The first fragment has one deletion. All copies reuse the original three-row file.
+async fn snapshot(
+  root: &Path,
+  count: u64,
+  edit: impl FnOnce(&mut lance_table::format::Manifest),
+) -> std::path::PathBuf {
   use lance_table::io::commit::write_manifest_file_to_path;
 
-  let root = tempfile::tempdir().unwrap();
-  let key = "large.lance";
   let batch = RecordBatch::try_from_iter([(
     "name",
     Arc::new(StringArray::from(vec!["a", "b", "c"])) as _,
@@ -67,7 +104,7 @@ async fn large_manifest_pages_keep_logical_offsets_and_the_original_snapshot() {
   .unwrap();
   let schema = batch.schema();
   let reader = RecordBatchIterator::new([Ok(batch)], schema);
-  let mut ds = Dataset::write(reader, root.path().join(key).to_str().unwrap(), None)
+  let mut ds = Dataset::write(reader, root.join(KEY).to_str().unwrap(), None)
     .await
     .unwrap();
   let original = ds.manifest().fragments[0].clone();
@@ -75,83 +112,140 @@ async fn large_manifest_pages_keep_logical_offsets_and_the_original_snapshot() {
 
   let store = ds.object_store(None).await.unwrap();
   let snapshot = root
-    .path()
-    .join(key)
+    .join(KEY)
     .join("_versions")
     .join(ds.manifest_location().path.filename().unwrap());
-  let indexes = tempfile::tempdir().unwrap();
-  let build = |dir: &Path| {
-    let mut cmd = Command::new(env!("CARGO_BIN_EXE_omni-stream"));
-    cmd.arg("lance-index").arg(&snapshot).arg(dir);
-    cmd
-  };
-  let local = json!({"root_path":root.path(), "lance_index_dir":indexes.path()});
-  let plain = json!({"root_path":root.path()});
   let mut manifest = ds.manifest().clone();
-  let publish = async |m: &mut lance_table::format::Manifest| {
-    m.update_max_fragment_id();
-    write_manifest_file_to_path(&store, m, None, &ds.manifest_location().path, None)
-      .await
-      .unwrap();
-  };
-  let fragment = |id| {
+  Arc::make_mut(&mut manifest.fragments).extend((1..count).map(|id| {
     let mut fragment = original.clone();
     fragment.id = id;
     fragment
-  };
+  }));
+  edit(&mut manifest);
+  manifest.update_max_fragment_id();
+  write_manifest_file_to_path(
+    &store,
+    &mut manifest,
+    None,
+    &ds.manifest_location().path,
+    None,
+  )
+  .await
+  .unwrap();
+  snapshot
+}
 
-  // A small manifest can still need an index under a tight read budget.
-  Arc::make_mut(&mut manifest.fragments).extend((1..128).map(fragment));
-  publish(&mut manifest).await;
+fn build(snapshot: &Path, dir: &Path) -> Command {
+  let mut cmd = Command::new(env!("CARGO_BIN_EXE_omni-stream"));
+  cmd.arg("lance-index").arg(snapshot).arg(dir);
+  cmd
+}
+
+fn page(output: std::process::Output) -> serde_json::Value {
+  assert!(output.status.success(), "{:?}", output.status);
+  assert_eq!(
+    &output.stdout[..2],
+    &200_u16.to_be_bytes(),
+    "{}",
+    String::from_utf8_lossy(&output.stdout[2..])
+  );
+  serde_json::from_slice(&output.stdout[2..]).unwrap()
+}
+
+#[tokio::test]
+async fn small_manifests_use_indexes_under_tight_budgets() {
+  let root = tempfile::tempdir().unwrap();
+  let indexes = tempfile::tempdir().unwrap();
+  let snapshot = snapshot(root.path(), 128, |_| {}).await;
+  let local = json!({"root_path":root.path(), "lance_index_dir":indexes.path()});
   assert!(snapshot.metadata().unwrap().len() < 64 << 10);
   let schema = json!({"version":2, "schema_only":true});
   let budget = json!({"max_read_bytes":4096});
-  let out = read_page(plain.clone(), key, schema.clone(), budget.clone()).await;
-  assert_eq!(&out.stdout[..2], &413_u16.to_be_bytes());
-  assert!(build(indexes.path()).status().await.unwrap().success());
-  let out = read_page(local.clone(), key, schema, budget).await;
-  assert_eq!(&out.stdout[..2], &200_u16.to_be_bytes());
-
-  // An unknown count after a skipped prefix and a visible fragment must
-  // preserve both the logical start and the original snapshot total.
-  Arc::make_mut(&mut manifest.fragments)[2].physical_rows = None;
-  manifest
-    .schema
-    .metadata
-    .insert("notes".into(), "x".repeat(70 << 10));
-  publish(&mut manifest).await;
   let out = read_page(
-    plain.clone(),
-    key,
+    json!({"root_path":root.path()}),
+    KEY,
+    schema.clone(),
+    budget.clone(),
+  )
+  .await;
+  assert_eq!(&out.stdout[..2], &413_u16.to_be_bytes());
+  assert!(
+    build(&snapshot, indexes.path())
+      .status()
+      .await
+      .unwrap()
+      .success()
+  );
+  let out = read_page(local, KEY, schema, budget).await;
+  assert_eq!(&out.stdout[..2], &200_u16.to_be_bytes());
+}
+
+#[tokio::test]
+async fn missing_counts_preserve_rows_without_reopening_the_snapshot() {
+  let root = tempfile::tempdir().unwrap();
+  let indexes = tempfile::tempdir().unwrap();
+  let snapshot = snapshot(root.path(), 128, |manifest| {
+    Arc::make_mut(&mut manifest.fragments)[2].physical_rows = None;
+    manifest
+      .schema
+      .metadata
+      .insert("notes".into(), "x".repeat(70 << 10));
+  })
+  .await;
+  let out = read_page(
+    json!({"root_path":root.path()}),
+    KEY,
     json!({"version":2,"offset":4,"limit":3}),
     json!({"max_read_bytes":128 << 10}),
   )
   .await;
-  assert_eq!(&out.stdout[..2], &200_u16.to_be_bytes());
-  let page: serde_json::Value = serde_json::from_slice(&out.stdout[2..]).unwrap();
+  let page = page(out);
   assert_eq!(page["total"], 383);
   assert_eq!(
     page["rows"],
     json!([{"name":"c"},{"name":"a"},{"name":"b"}])
   );
-  let out = build(indexes.path()).output().await.unwrap();
+  let out = build(&snapshot, indexes.path()).output().await.unwrap();
   assert!(!out.status.success());
   assert!(String::from_utf8_lossy(&out.stderr).contains("unknown row count"));
+}
 
-  // Reuse one tiny data file. The full fragment array alone exceeds 4 MiB.
-  manifest = ds.manifest().clone();
-  Arc::make_mut(&mut manifest.fragments).extend((1..25_000).map(fragment));
-  publish(&mut manifest).await;
+#[tokio::test]
+async fn small_table_metadata_entries_are_skipped_in_both_paths() {
+  let root = tempfile::tempdir().unwrap();
+  let indexes = tempfile::tempdir().unwrap();
+  let snapshot = snapshot(root.path(), 1, |m| {
+    for n in 0..33 {
+      m.table_metadata.insert(n.to_string(), "x".repeat(50 << 10));
+    }
+  })
+  .await;
+  assert!(
+    build(&snapshot, indexes.path())
+      .status()
+      .await
+      .unwrap()
+      .success()
+  );
+  for dir in [None, Some(indexes.path())] {
+    let local = json!({"root_path":root.path(), "lance_index_dir":dir});
+    let out = read_page(local, KEY, json!({"version":2}), json!({})).await;
+    assert_eq!(page(out)["rows"], json!([{"name":"a"},{"name":"c"}]));
+  }
+}
+
+#[tokio::test]
+async fn large_manifest_pages_keep_logical_offsets_and_the_original_snapshot() {
+  let root = tempfile::tempdir().unwrap();
+  snapshot(root.path(), 25_000, |_| {}).await;
   for (offset, rows) in [
     (1, json!([{"name":"c"}, {"name":"a"}, {"name":"b"}])),
     (74_998, json!([{"name":"c"}])),
     (74_999, json!([])),
   ] {
     let query = json!({"version":2, "offset":offset, "limit":3, "columns":"[\"name\"]"});
-    let output = read_page(plain.clone(), key, query, json!({})).await;
-    assert!(output.status.success());
-    assert_eq!(&output.stdout[..2], &200_u16.to_be_bytes());
-    let page: serde_json::Value = serde_json::from_slice(&output.stdout[2..]).unwrap();
+    let output = read_page(json!({"root_path":root.path()}), KEY, query, json!({})).await;
+    let page = page(output);
     assert_eq!(page["total"], 74_999);
     assert_eq!(page["fragments"], 25_000);
     assert_eq!(page["version"], 2);
@@ -160,22 +254,29 @@ async fn large_manifest_pages_keep_logical_offsets_and_the_original_snapshot() {
   }
   let limited = read_page(
     json!({"root_path":root.path()}),
-    key,
+    KEY,
     json!({}),
     json!({"max_read_bytes":65536}),
   )
   .await;
   assert_eq!(&limited.stdout[..2], &413_u16.to_be_bytes());
+}
 
+#[tokio::test]
+async fn sparse_pages_check_offsets_and_snapshot_identity() {
+  let root = tempfile::tempdir().unwrap();
+  let indexes = tempfile::tempdir().unwrap();
+  let snapshot = snapshot(root.path(), 25_000, |_| {}).await;
+  let local = json!({"root_path":root.path(), "lance_index_dir":indexes.path()});
   assert!(
-    !build(snapshot.parent().unwrap())
+    !build(&snapshot, snapshot.parent().unwrap())
       .output()
       .await
       .unwrap()
       .status
       .success()
   );
-  let out = build(indexes.path()).output().await.unwrap();
+  let out = build(&snapshot, indexes.path()).output().await.unwrap();
   assert!(
     out.status.success(),
     "{:?}",
@@ -183,10 +284,26 @@ async fn large_manifest_pages_keep_logical_offsets_and_the_original_snapshot() {
   );
   let name = String::from_utf8(out.stdout).unwrap();
   let index = indexes.path().join(name.split_whitespace().next().unwrap());
+
+  // A failed rename leaves the original destination intact.
+  let blocked = tempfile::tempdir().unwrap();
+  let target = blocked.path().join(index.file_name().unwrap());
+  std::fs::create_dir(&target).unwrap();
+  assert!(
+    !build(&snapshot, blocked.path())
+      .output()
+      .await
+      .unwrap()
+      .status
+      .success()
+  );
+  assert!(target.is_dir());
+  assert_eq!(std::fs::read_dir(blocked.path()).unwrap().count(), 1);
+
   let indexed = |offset, budget| {
     read_page(
       local.clone(),
-      key,
+      KEY,
       json!({"version":2,"offset":offset,"limit":3}),
       json!({"max_read_bytes":budget}),
     )
@@ -198,13 +315,7 @@ async fn large_manifest_pages_keep_logical_offsets_and_the_original_snapshot() {
     (74_999, json!([])),
   ] {
     let out = indexed(offset, 65536).await;
-    assert_eq!(
-      &out.stdout[..2],
-      &200_u16.to_be_bytes(),
-      "{}",
-      String::from_utf8_lossy(&out.stdout[2..])
-    );
-    let page: serde_json::Value = serde_json::from_slice(&out.stdout[2..]).unwrap();
+    let page = page(out);
     assert_eq!(page["rows"], rows);
     assert_eq!(page["total"], 74_999);
     assert_eq!(page["fragments"], 25_000);

@@ -97,9 +97,17 @@ pub(crate) async fn build_index(path: &Path, dir: &Path) -> anyhow::Result<()> {
 
   let temp = dir.join(format!(".{key}.{}", std::process::id()));
   let mut out = fs::File::create_new(&temp).await?;
-  out.write_all(&data).await?;
-  out.sync_all().await?;
-  fs::rename(&temp, dir.join(&key)).await?;
+  let result = async {
+    out.write_all(&data).await?;
+    out.sync_all().await?;
+    drop(out);
+    fs::rename(&temp, dir.join(&key)).await
+  }
+  .await;
+  if let Err(e) = result {
+    let _ = fs::remove_file(&temp).await;
+    return Err(e.into());
+  }
   println!(
     "{key}  {} fragments, {} rows, {} bytes",
     page.fragments,
@@ -184,17 +192,21 @@ pub(super) async fn lookup(
   }
   let (pairs, mut tail) = data.split_at(data.len() - size_of::<u64>());
   let fragments = tail.get_u64_le() as usize;
-  let points: Vec<_> = pairs
-    .chunks_exact(POINT)
-    .map(|mut p| (p.get_u64_le() as usize, p.get_u64_le() as usize))
-    .collect();
+  // Search the checked index in place, without allocating a second point table.
+  let (points, _) = pairs.as_chunks::<POINT>();
+  let point = |bytes: &[u8; POINT]| {
+    let mut p = bytes.as_slice();
+    (p.get_u64_le() as usize, p.get_u64_le() as usize)
+  };
   let last = points.len() - 1;
-  let (total, stop) = points[last];
+  let (zero, start) = point(&points[0]);
+  let (total, stop) = point(&points[last]);
   if fragments.div_ceil(STRIDE) != last
-    || points[0].0 != 0
-    || points
-      .windows(2)
-      .any(|p| p[0].0 > p[1].0 || p[0].1 >= p[1].1)
+    || zero != 0
+    || !points
+      .iter()
+      .map(point)
+      .is_sorted_by(|a, b| a.0 <= b.0 && a.1 < b.1)
   {
     return Err(invalid());
   }
@@ -203,14 +215,16 @@ pub(super) async fn lookup(
     (0, 0)
   } else {
     (
-      points.partition_point(|p| p.0 <= range.start) - 1,
-      points.partition_point(|p| p.0 < range.end).min(last),
+      points.partition_point(|p| point(p).0 <= range.start) - 1,
+      points.partition_point(|p| point(p).0 < range.end).min(last),
     )
   };
+  let (row, offset) = point(&points[first]);
+  let (end_row, end_offset) = point(&points[after]);
   Ok(Some(Plan {
     key: index.root,
-    offsets: [points[0].1, points[first].1, points[after].1, stop],
-    rows: points[first].0..points[after].0,
+    offsets: [start, offset, end_offset, stop],
+    rows: row..end_row,
     count: (after * STRIDE).min(fragments) - first * STRIDE,
     total,
     fragments,

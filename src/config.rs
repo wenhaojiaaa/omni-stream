@@ -617,6 +617,11 @@ impl Config {
       );
     }
 
+    // Environment splits on every underscore. Keep Lance's multi-word keys intact.
+    for key in ["max_read_bytes", "max_decode_bytes", "max_display_bytes"] {
+      let var = format!("{ENV_PREFIX}_LANCE_{}", key.to_ascii_uppercase());
+      builder = builder.set_override_option(format!("lance.{key}"), env::var(var).ok())?;
+    }
     let raw = builder
       .add_source(
         Environment::with_prefix(ENV_PREFIX)
