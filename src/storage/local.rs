@@ -113,6 +113,8 @@ impl ListingCache {
 }
 
 pub struct LocalFsBackend {
+  #[cfg(feature = "lance")]
+  lance_index_dir: Option<PathBuf>,
   root: PathBuf,
   follow_symlinks: bool,
   hide_dot_entries: bool,
@@ -123,10 +125,18 @@ impl LocalFsBackend {
   pub fn new(root: impl Into<PathBuf>, follow_symlinks: bool, hide_dot_entries: bool) -> Self {
     Self {
       root: root.into(),
+      #[cfg(feature = "lance")]
+      lance_index_dir: None,
       follow_symlinks,
       hide_dot_entries,
       cache: Arc::new(ListingCache::default()),
     }
+  }
+
+  #[cfg(feature = "lance")]
+  pub(super) fn with_lance_index_dir(mut self, path: Option<PathBuf>) -> Self {
+    self.lance_index_dir = path;
+    self
   }
 
   async fn read_file(
@@ -483,6 +493,12 @@ fn temp_name() -> String {
 
 #[async_trait]
 impl StorageBackend for LocalFsBackend {
+  #[cfg(feature = "lance")]
+  fn lance_index_paths(&self, key: &str) -> Option<(PathBuf, &Path)> {
+    let dir = self.lance_index_dir.as_deref()?;
+    Some((self.resolve(key).ok()?, dir))
+  }
+
   #[cfg(feature = "lance")]
   async fn check_read_scope(&self, root: &str, member: &str) -> Result<(), AppError> {
     let storage_root = fs::canonicalize(&self.root).await?;

@@ -296,6 +296,10 @@ fn mask_secret(s: Option<&str>) -> &'static str {
 #[cfg_attr(feature = "lance", derive(serde::Serialize))]
 #[derive(Debug, Clone, Deserialize)]
 pub struct LocalConfig {
+  /// Trusted, read-only directory of offline Lance snapshot indexes.
+  #[cfg(feature = "lance")]
+  #[serde(default)]
+  pub lance_index_dir: Option<PathBuf>,
   #[serde(deserialize_with = "deser_path_expand_tilde")]
   pub root_path: PathBuf,
   // Follow symlinks when serving / listing under `root_path`. When false,
@@ -571,6 +575,8 @@ impl Config {
         writeable: false,
         s3: None,
         local: Some(LocalConfig {
+          #[cfg(feature = "lance")]
+          lance_index_dir: None,
           root_path,
           follow_symlinks: default_follow_symlinks(),
           hide_dot_entries: default_hide_dot_entries(),

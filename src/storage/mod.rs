@@ -84,6 +84,12 @@ pub struct ListResult {
 
 #[async_trait]
 pub trait StorageBackend: Send + Sync {
+  /// Optional local snapshot and external index directory for a scoped manifest.
+  #[cfg(feature = "lance")]
+  fn lance_index_paths(&self, _key: &str) -> Option<(std::path::PathBuf, &std::path::Path)> {
+    None
+  }
+
   /// Check a dataset member before opening it. Object-storage keys have no
   /// symlinks. Filesystem implementations also verify the resolved scope.
   #[cfg(feature = "lance")]

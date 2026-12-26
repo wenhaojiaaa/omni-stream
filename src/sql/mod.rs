@@ -283,6 +283,8 @@ mod tests {
         writeable: false,
         s3: None,
         local: Some(LocalConfig {
+          #[cfg(feature = "lance")]
+          lance_index_dir: None,
           root_path: root.to_path_buf(),
           follow_symlinks,
           hide_dot_entries: true,

@@ -66,6 +66,7 @@ type = "local"       # required
 #                    # via the write API. Requires auth.enabled = true.
 
 [storages.local]
+# lance_index_dir = "/var/lib/omni-lance-indexes"  # optional, trusted offline indexes outside the storage root
 root_path = "/var/lib/omni-stream"  # required; absolute or ~-prefixed, no ".." traversal
 # follow_symlinks = true            # default; false → symlinks surfaced as entries, reads Forbidden
 # hide_dot_entries = true           # default; false → list and allow file API access to dot-prefixed files and directories

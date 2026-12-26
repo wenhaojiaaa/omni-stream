@@ -70,6 +70,13 @@ async fn main() -> anyhow::Result<()> {
   let mut argv = std::env::args().skip(1);
   let cfg = match argv.next() {
     Some(sub) => match sub.as_str() {
+      #[cfg(feature = "lance")]
+      "lance-index" => {
+        let (Some(manifest), Some(dir), None) = (argv.next(), argv.next(), argv.next()) else {
+          anyhow::bail!("usage: omni-stream lance-index <manifest> <index-dir>");
+        };
+        return lance_preview::build_index(manifest.as_ref(), dir.as_ref()).await;
+      }
       "config" => return run_config_admin(argv.collect::<Vec<_>>()),
       "cache" => {
         let cfg = Config::load().context("load configuration")?;
@@ -396,6 +403,11 @@ fn print_top_help() {
     cli_style::cyan("omni-stream serve"),
     cli_style::cyan("<location>"),
     cli_style::dim("(see `serve --help`)"),
+  );
+  #[cfg(feature = "lance")]
+  println!(
+    "  {} <manifest> <index-dir>  Index a local Lance snapshot",
+    cli_style::cyan("omni-stream lance-index")
   );
   println!(
     "  {} {}     Inspect / manage the config file {}",

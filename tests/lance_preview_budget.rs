@@ -30,6 +30,15 @@ async fn worker(
   query: serde_json::Value,
   limits: serde_json::Value,
 ) -> std::process::Output {
+  read_page(json!({"root_path":root}), key, query, limits).await
+}
+
+async fn read_page(
+  local: serde_json::Value,
+  key: &str,
+  query: serde_json::Value,
+  limits: serde_json::Value,
+) -> std::process::Output {
   let mut child = Command::new(env!("CARGO_BIN_EXE_omni-stream"))
     .arg("lance-preview-worker")
     .env("TOKIO_WORKER_THREADS", "2")
@@ -40,7 +49,7 @@ async fn worker(
     .spawn()
     .unwrap();
   let request = json!([
-    {"name":"test","type":"local","local":{"root_path":root}},
+    {"name":"test","type":"local","local":local},
     key,
     query,
     limits
@@ -110,6 +119,85 @@ async fn large_manifest_pages_keep_logical_offsets_and_the_original_snapshot() {
   }
   let limited = worker(root.path(), key, json!({}), json!({"max_read_bytes":65536})).await;
   assert_eq!(&limited.stdout[..2], &413_u16.to_be_bytes());
+
+  let indexes = tempfile::tempdir().unwrap();
+  let snapshot = root
+    .path()
+    .join(key)
+    .join("_versions")
+    .join(ds.manifest_location().path.filename().unwrap());
+  let build = |dir: &Path| {
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_omni-stream"));
+    cmd.arg("lance-index").arg(&snapshot).arg(dir);
+    cmd
+  };
+  assert!(
+    !build(snapshot.parent().unwrap())
+      .output()
+      .await
+      .unwrap()
+      .status
+      .success()
+  );
+  let out = build(indexes.path()).output().await.unwrap();
+  assert!(
+    out.status.success(),
+    "{:?}",
+    String::from_utf8_lossy(&out.stderr)
+  );
+  let index = std::fs::read_dir(indexes.path())
+    .unwrap()
+    .next()
+    .unwrap()
+    .unwrap()
+    .path();
+  let local = json!({"root_path":root.path(), "lance_index_dir":indexes.path()});
+  let indexed = |offset, budget| {
+    read_page(
+      local.clone(),
+      key,
+      json!({"version":2,"offset":offset,"limit":3}),
+      json!({"max_read_bytes":budget}),
+    )
+  };
+  for (offset, rows) in [
+    (766, json!([{"name":"c"},{"name":"a"},{"name":"b"}])),
+    (767, json!([{"name":"a"},{"name":"b"},{"name":"c"}])),
+    (74_998, json!([{"name":"c"}])),
+    (74_999, json!([])),
+  ] {
+    let out = indexed(offset, 65536).await;
+    assert_eq!(
+      &out.stdout[..2],
+      &200_u16.to_be_bytes(),
+      "{}",
+      String::from_utf8_lossy(&out.stdout[2..])
+    );
+    let page: serde_json::Value = serde_json::from_slice(&out.stdout[2..]).unwrap();
+    assert_eq!(page["rows"], rows);
+    assert_eq!(page["total"], 74_999);
+    assert_eq!(page["fragments"], 25_000);
+  }
+  assert_eq!(
+    &indexed(766, 1024).await.stdout[..2],
+    &413_u16.to_be_bytes()
+  );
+  let mut bytes = std::fs::read(&index).unwrap();
+  bytes[16] ^= 1;
+  std::fs::write(&index, bytes).unwrap();
+  assert_ne!(
+    &indexed(766, 65536).await.stdout[..2],
+    &200_u16.to_be_bytes()
+  );
+
+  // An atomically replaced snapshot must never reuse the previous offsets.
+  let copy = root.path().join("replacement");
+  std::fs::copy(&snapshot, &copy).unwrap();
+  std::fs::rename(copy, &snapshot).unwrap();
+  assert_eq!(
+    &indexed(766, 65536).await.stdout[..2],
+    &413_u16.to_be_bytes()
+  );
 }
 
 #[tokio::test]

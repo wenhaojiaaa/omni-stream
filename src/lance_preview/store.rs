@@ -21,7 +21,7 @@ use crate::{
 
 #[derive(Clone)]
 pub(super) struct DatasetStore {
-  backend: Arc<dyn StorageBackend>,
+  pub(super) backend: Arc<dyn StorageBackend>,
   root: String,
   limit: u64,
   remaining: Arc<AtomicU64>,
@@ -39,11 +39,20 @@ impl DatasetStore {
     }
   }
 
+  // Share the request budget across ranges in the dataset and its sidecar.
+  pub(super) fn sidecar(&self, dir: &std::path::Path, name: String) -> Self {
+    Self {
+      backend: Arc::new(crate::storage::local::LocalFsBackend::new(dir, false, true)),
+      root: name,
+      ..self.clone()
+    }
+  }
+
   pub fn bytes_requested(&self) -> u64 {
     self.limit - self.remaining.load(Ordering::Relaxed)
   }
 
-  fn key(&self, path: &Path) -> Result<String> {
+  pub(super) fn key(&self, path: &Path) -> Result<String> {
     if path.as_ref() == "selected-file" {
       return Ok(self.root.clone());
     }

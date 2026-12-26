@@ -1,14 +1,15 @@
-//! Read large flat manifests one protobuf field at a time. Only the fragments
+//! Read manifests one protobuf field at a time. Only the fragments
 //! intersecting this page are passed to Lance, with their original IDs intact.
 use std::{io, ops::Range, sync::Arc};
 
-use futures::TryStreamExt;
+use futures::{StreamExt, TryStreamExt, stream};
 use lance::{Dataset, Error, Result, dataset::builder::DatasetBuilder, session::Session};
 use lance_io::{
   object_store::{ObjectStoreProvider, ObjectStoreRegistry},
   utils::read_metadata_offset,
 };
 use lance_table::{
+  feature_flags::FLAG_FRAGMENT_TREE,
   format::{MAGIC, pb},
   io::commit::{CommitHandler, ConditionalPutCommitHandler},
 };
@@ -17,7 +18,7 @@ use prost::{Message, encoding};
 use tokio::io::{AsyncRead, AsyncReadExt};
 use tokio_util::io::StreamReader;
 
-use super::store::DatasetStore;
+use super::{sparse, store::DatasetStore, tree};
 
 const BLOCK: usize = 64 << 10;
 const URI: &str = "memory:///dataset";
@@ -59,10 +60,33 @@ pub(super) struct Window {
   pub start: usize,
 }
 
+impl Window {
+  pub(super) fn include(&mut self, rows: usize, range: &Range<usize>) -> Result<bool> {
+    let start = self.total;
+    self.fragments += 1;
+    self.total = start
+      .checked_add(rows)
+      .ok_or_else(|| Error::io("Lance row count overflow"))?;
+    if self.total <= range.start {
+      self.start = self.total;
+    }
+    Ok(rows > 0 && start < range.end && self.total > range.start)
+  }
+}
+
+pub(super) fn offset(footer: &bytes::Bytes, end: usize) -> Result<usize> {
+  let offset = read_metadata_offset(footer)?;
+  if !footer.ends_with(MAGIC) || end < 4 || offset > end - 4 {
+    return Err(Error::io("invalid Lance manifest footer"));
+  }
+  Ok(offset)
+}
+
 pub(super) async fn open(
   store: Arc<DatasetStore>,
   version: Option<u64>,
   range: Range<usize>,
+  budget: usize,
 ) -> Result<(Dataset, Option<Window>)> {
   let storage = store.new_store(URI.parse()?, &Default::default()).await?;
   let base = Path::from("dataset");
@@ -79,7 +103,7 @@ pub(super) async fn open(
     }
   };
   let registry = Arc::new(ObjectStoreRegistry::empty());
-  registry.insert("memory", store);
+  registry.insert("memory", store.clone());
   let mut builder = DatasetBuilder::from_uri(URI)
     .with_session(Arc::new(Session::new(0, 2 << 20, registry)))
     .with_version(location.version);
@@ -89,19 +113,43 @@ pub(super) async fn open(
     None => reader.size().await?,
   };
   let mut window = None;
-  if size > BLOCK {
+  if size >= 20 {
     let end = size - 16;
     let footer = reader.get_range(end..size).await?;
-    let offset = read_metadata_offset(&footer)?;
-    if !footer.ends_with(MAGIC) || offset > end - 4 {
-      return Err(Error::io("invalid Lance manifest footer"));
+    let offset = offset(&footer, end)?;
+    let plan = if size > BLOCK {
+      sparse::lookup(&store, &location.path, offset..end, &range).await?
+    } else {
+      None
+    };
+    let mut local = range.clone();
+    let ranges = if let Some(plan) = &plan {
+      local = local.start - plan.rows.start..local.end.saturating_sub(plan.rows.start);
+      plan.ranges.clone()
+    } else {
+      [offset..end, 0..0, 0..0]
+    };
+    let len = ranges.iter().map(Range::len).sum::<usize>() - 4;
+    let mut streams = Vec::with_capacity(3);
+    for r in ranges {
+      if !r.is_empty() {
+        streams.push(reader.get_range_stream(r).await?);
+      }
     }
-    let stream = reader.get_range_stream(offset..end).await?;
-    let mut input = StreamReader::new(stream.map_err(io::Error::other));
+    let stream = stream::iter(streams).flatten().map_err(io::Error::other);
+    let mut input = StreamReader::new(stream);
     if input.read_u32_le().await? as usize != end - offset - 4 {
       return Err(Error::io("invalid Lance manifest length"));
     }
-    if let Some((page, bytes)) = select(&mut input, end - offset - 4, range).await? {
+    if let Some((mut page, mut bytes)) = select(&mut input, len, local, None).await? {
+      if let Some(plan) = plan {
+        plan.apply(&mut page).await?;
+      } else if page.fragments == 0 {
+        let manifest = pb::Manifest::decode(bytes.as_slice())?;
+        if manifest.fragment_tree.is_some() {
+          (page, bytes) = tree::resolve(&storage, manifest, range, budget).await?;
+        }
+      }
       builder = builder.with_serialized_manifest(&bytes)?;
       window = Some(page);
     }
@@ -116,14 +164,18 @@ pub(super) async fn open(
 // Keep the wire representation of schema, feature flags and selected fragments.
 // A field may straddle reads. Leave oversized fields and legacy row counts to
 // the normal SDK loader, sharing the remaining budget and pinned version.
-async fn select(
+pub(super) async fn select(
   input: &mut (impl AsyncRead + Unpin),
-  mut remaining: usize,
+  len: usize,
   range: Range<usize>,
+  mut index: Option<&mut sparse::Index>,
 ) -> Result<Option<(Window, Vec<u8>)>> {
+  let mut remaining = len;
   let mut page = Window::default();
   let mut selected = Vec::new();
-  let mut buf = vec![0; BLOCK];
+  let mut buf = vec![0; len.min(BLOCK)];
+  let mut tree = false;
+  let mut tree_flags = false;
   let mut filled = 0;
   while remaining > 0 {
     if filled == BLOCK {
@@ -149,32 +201,43 @@ async fn select(
       };
       let bytes = &rest[..rest.len() - tail.len()];
       rest = tail;
+      if matches!(tag, 9 | 10) {
+        encoding::check_wire_type(encoding::WireType::Varint, wire)?;
+        tree_flags |= encoding::decode_varint(&mut &value[..])? & FLAG_FRAGMENT_TREE != 0;
+      }
       if tag == 22 {
-        return Ok(None); // A fragment tree must be resolved by Lance.
+        if tree || page.fragments != 0 || index.is_some() {
+          return Err(Error::io("expected a single Lance fragment layout"));
+        }
+        tree = true;
       }
       // Manifest.fragments is repeated DataFragment (field 2).
       if tag == 2 {
+        if tree {
+          return Err(Error::io("mixed Lance fragment layouts"));
+        }
         encoding::check_wire_type(encoding::WireType::LengthDelimited, wire)?;
         let Some(rows) = FragmentRows::decode_length_delimited(value)?.count()? else {
           return Ok(None);
         };
-        let start = page.total;
-        page.fragments += 1;
-        page.total = start
-          .checked_add(rows)
-          .ok_or_else(|| Error::io("Lance row count overflow"))?;
-        if page.total <= range.start {
-          page.start = page.total;
+        if let Some(index) = index.as_deref_mut() {
+          let end = len - remaining - rest.len();
+          index.record(&page, end - bytes.len()..end)?;
         }
-        if rows == 0 || start >= range.end || page.total <= range.start {
+        if !page.include(rows, &range)? {
           continue;
         }
       }
-      selected.extend_from_slice(bytes);
+      if index.is_none() {
+        selected.extend_from_slice(bytes);
+      }
     }
     let consumed = filled - rest.len();
     buf.copy_within(consumed..filled, 0);
     filled -= consumed;
+  }
+  if tree_flags != tree {
+    return Err(Error::io("inconsistent Lance fragment tree flags"));
   }
   Ok(Some((page, selected)))
 }
@@ -194,7 +257,7 @@ mod tests {
       fragment.deletion_file.as_mut().unwrap().num_deleted_rows = deleted;
       let mut bytes = Vec::new();
       encoding::message::encode(2, &fragment, &mut bytes);
-      let result = select(&mut bytes.as_slice(), bytes.len(), 0..1).await;
+      let result = select(&mut bytes.as_slice(), bytes.len(), 0..1, None).await;
       if deleted == 0 {
         assert!(result.unwrap().is_none());
       } else {
@@ -202,7 +265,7 @@ mod tests {
       }
       bytes.pop();
       assert!(
-        select(&mut bytes.as_slice(), bytes.len(), 0..1)
+        select(&mut bytes.as_slice(), bytes.len(), 0..1, None)
           .await
           .is_err()
       );

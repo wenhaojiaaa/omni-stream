@@ -251,11 +251,14 @@ pub(crate) async fn build_one(entry: &StorageConfig) -> anyhow::Result<Arc<dyn S
       })?;
       validate_local_root(&local.root_path)
         .with_context(|| format!("invalid root_path for storage '{}'", entry.name))?;
-      Arc::new(LocalFsBackend::new(
-        local.root_path.clone(),
+      let backend = LocalFsBackend::new(
+        &local.root_path,
         local.follow_symlinks,
         local.hide_dot_entries,
-      ))
+      );
+      #[cfg(feature = "lance")]
+      let backend = backend.with_lance_index_dir(local.lance_index_dir.clone());
+      Arc::new(backend)
     }
   };
   Ok(backend)
