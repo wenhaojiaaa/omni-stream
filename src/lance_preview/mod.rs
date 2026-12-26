@@ -2,6 +2,7 @@ mod budget;
 mod worker;
 pub(crate) use worker::run_worker;
 mod decimal;
+mod manifest;
 mod store;
 
 use crate::{config::LanceConfig, error::AppError, handlers::AppState, storage::StorageBackend};
@@ -13,11 +14,10 @@ use axum::{
   response::{IntoResponse, Response},
 };
 use futures::{StreamExt, TryStreamExt, stream};
-use lance::{dataset::builder::DatasetBuilder, session::Session};
 use lance_file::reader::{FileReader, FileReaderOptions};
 use lance_io::{
   ReadBatchParams,
-  object_store::{ObjectStoreProvider, ObjectStoreRegistry},
+  object_store::ObjectStoreProvider,
   scheduler::{ScanScheduler, SchedulerConfig},
   utils::CachedFileSize,
 };
@@ -195,9 +195,10 @@ async fn page(
   if !(1..=PAGE_ROWS).contains(&limit) {
     return Err(AppError::InvalidRange("limit must be 1..20".into()));
   }
+  let end = query.offset.saturating_add(limit);
 
   enum Source {
-    Dataset(Box<lance::Dataset>),
+    Dataset(Box<lance::Dataset>, manifest::Window),
     File(FileReader),
   }
   let store = Arc::new(store::DatasetStore::new(
@@ -256,12 +257,15 @@ async fn page(
     .map_err(read_error)?;
     Source::File(reader)
   } else {
-    // A missing versions directory identifies an ordinary folder. Preserve all
-    // subsequent errors (missing fragments, stale snapshots, corrupt manifests).
     if query.version.is_none() {
       backend
         .check_read_scope(root, &format!("{root}/_versions"))
         .await?;
+    }
+    // Let Lance probe its version hint before listing a large _versions directory.
+    // Only an absent/empty directory identifies an ordinary folder.
+    let opened = manifest::open(store.clone(), query.version, query.offset..end).await;
+    if query.version.is_none() && opened.as_ref().is_err_and(|e| e.is_not_found()) {
       let versions = backend
         .list_files(&format!("{root}/_versions/"), None)
         .await?;
@@ -270,18 +274,19 @@ async fn page(
       }
     }
 
-    let registry = Arc::new(ObjectStoreRegistry::empty());
-    registry.insert("memory", store.clone());
-    let session = Arc::new(Session::new(0, 2 << 20, registry));
-    let mut builder = DatasetBuilder::from_uri("memory:///dataset").with_session(session);
-    if let Some(version) = query.version {
-      builder = builder.with_version(version);
-    }
-    let ds = builder.load().await.map_err(read_error)?;
+    let (ds, window) = opened.map_err(read_error)?;
     if !ds.manifest().base_paths.is_empty() {
       return Err(AppError::Unsupported("external Lance base paths".into()));
     }
-    Source::Dataset(Box::new(ds))
+    let window = match window {
+      Some(window) => window,
+      None => manifest::Window {
+        total: ds.count_rows(None).await.map_err(read_error)?,
+        fragments: ds.manifest().fragments.len(),
+        start: 0,
+      },
+    };
+    Source::Dataset(Box::new(ds), window)
   };
   let (schema, total, version, file_format) = match &source {
     Source::File(f) => (
@@ -291,12 +296,7 @@ async fn page(
       None,
       Some(f.version().to_string()),
     ),
-    Source::Dataset(ds) => (
-      ds.schema(),
-      ds.count_rows(None).await.map_err(read_error)?,
-      Some(ds.version().version),
-      None,
-    ),
+    Source::Dataset(ds, window) => (ds.schema(), window.total, Some(ds.manifest().version), None),
   };
   if query.offset > total {
     return Err(AppError::InvalidRange(
@@ -325,7 +325,7 @@ async fn page(
     columns,
     rows: Vec::new(),
     fragments: match &source {
-      Source::Dataset(ds) => Some(ds.manifest().fragments.len()),
+      Source::Dataset(_, window) => Some(window.fragments),
       Source::File(_) => None,
     },
   };
@@ -345,18 +345,19 @@ async fn page(
     }
     result.columns.retain(|c| names.contains(&c.name));
   }
-  let range = query.offset..query.offset.saturating_add(limit).min(total);
+  let range = query.offset..end.min(total);
   let mut rows: Vec<Value> = if range.is_empty() || projection.fields.is_empty() {
     vec![json!({}); range.len()]
   } else {
     let mut batches = match &source {
-      Source::Dataset(ds) => {
+      Source::Dataset(ds, window) => {
         // take() materializes every requested row. Decode successive rows on
         // demand so an over-budget page can stop before fetching its tail.
         stream::iter(range)
           .then(move |row| {
             let projection = projection.clone();
-            async move { ds.take(&[row as u64], projection).await.map_err(read_error) }
+            let offset = (row - window.start) as u64;
+            async move { ds.take(&[offset], projection).await.map_err(read_error) }
           })
           .boxed()
       }
@@ -458,6 +459,27 @@ mod tests {
       serde_json::from_slice::<Value>(&writer.into_inner()).unwrap(),
       json!([{"price":"123456789012345678901.23456789"}, {}])
     );
+  }
+
+  #[tokio::test]
+  async fn ordinary_folders_are_distinct_from_broken_snapshots() {
+    use crate::storage::local::LocalFsBackend;
+    let dir = tempfile::tempdir().unwrap();
+    let versions = dir.path().join("folder.lance/_versions");
+    tokio::fs::create_dir_all(&versions).await.unwrap();
+    let read = || {
+      page(
+        Arc::new(LocalFsBackend::new(dir.path(), false, true)),
+        "folder.lance",
+        PageQuery::default(),
+        LanceConfig::default(),
+      )
+    };
+    assert!(matches!(read().await, Err(AppError::NotFound(_))));
+    tokio::fs::write(versions.join("1.manifest"), b"broken")
+      .await
+      .unwrap();
+    assert!(matches!(read().await, Err(AppError::InvalidModel(_))));
   }
 
   #[tokio::test]

@@ -15,6 +15,21 @@ async fn preview(
   columns: Option<&str>,
   limits: serde_json::Value,
 ) -> std::process::Output {
+  worker(
+    root,
+    key,
+    json!({"physical":physical,"limit":1,"columns":columns}),
+    limits,
+  )
+  .await
+}
+
+async fn worker(
+  root: &Path,
+  key: &str,
+  query: serde_json::Value,
+  limits: serde_json::Value,
+) -> std::process::Output {
   let mut child = Command::new(env!("CARGO_BIN_EXE_omni-stream"))
     .arg("lance-preview-worker")
     .env("TOKIO_WORKER_THREADS", "2")
@@ -27,7 +42,7 @@ async fn preview(
   let request = json!([
     {"name":"test","type":"local","local":{"root_path":root}},
     key,
-    {"physical":physical,"limit":1,"columns":columns},
+    query,
     limits
   ]);
   let mut input = child.stdin.take().unwrap();
@@ -37,6 +52,64 @@ async fn preview(
     .unwrap();
   drop(input);
   child.wait_with_output().await.unwrap()
+}
+
+#[tokio::test]
+async fn large_manifest_pages_keep_logical_offsets_and_the_original_snapshot() {
+  use lance_table::io::commit::write_manifest_file_to_path;
+
+  let root = tempfile::tempdir().unwrap();
+  let key = "large.lance";
+  let batch = RecordBatch::try_from_iter([(
+    "name",
+    Arc::new(StringArray::from(vec!["a", "b", "c"])) as _,
+  )])
+  .unwrap();
+  let schema = batch.schema();
+  let reader = RecordBatchIterator::new([Ok(batch)], schema);
+  let mut ds = Dataset::write(reader, root.path().join(key).to_str().unwrap(), None)
+    .await
+    .unwrap();
+  let original = ds.manifest().fragments[0].clone();
+  ds.delete("name = 'b'").await.unwrap();
+
+  // Reuse one tiny data file. The full fragment array alone exceeds 4 MiB.
+  let mut manifest = ds.manifest().clone();
+  Arc::make_mut(&mut manifest.fragments).extend((1..25_000).map(|id| {
+    let mut fragment = original.clone();
+    fragment.id = id;
+    fragment
+  }));
+  manifest.update_max_fragment_id();
+  let store = ds.object_store(None).await.unwrap();
+  write_manifest_file_to_path(
+    &store,
+    &mut manifest,
+    None,
+    &ds.manifest_location().path,
+    None,
+  )
+  .await
+  .unwrap();
+
+  for (offset, rows) in [
+    (1, json!([{"name":"c"}, {"name":"a"}, {"name":"b"}])),
+    (74_998, json!([{"name":"c"}])),
+    (74_999, json!([])),
+  ] {
+    let query = json!({"version":2, "offset":offset, "limit":3, "columns":"[\"name\"]"});
+    let output = worker(root.path(), key, query, json!({})).await;
+    assert!(output.status.success());
+    assert_eq!(&output.stdout[..2], &200_u16.to_be_bytes());
+    let page: serde_json::Value = serde_json::from_slice(&output.stdout[2..]).unwrap();
+    assert_eq!(page["total"], 74_999);
+    assert_eq!(page["fragments"], 25_000);
+    assert_eq!(page["version"], 2);
+    assert_eq!(page["offset"], offset);
+    assert_eq!(page["rows"], rows);
+  }
+  let limited = worker(root.path(), key, json!({}), json!({"max_read_bytes":65536})).await;
+  assert_eq!(&limited.stdout[..2], &413_u16.to_be_bytes());
 }
 
 #[tokio::test]

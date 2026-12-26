@@ -29,7 +29,7 @@ include = [
 
 [features]
 default = []
-lance = ["dep:lance", "dep:lance-io", "dep:lance-file", "dep:lance-encoding", "dep:object_store", "dep:arrow-array", "dep:chrono", "dep:arrow-json", "dep:arrow-schema", "dep:async-stream", "dep:url"]
+lance = ["dep:lance", "dep:lance-io", "dep:lance-file", "dep:lance-encoding", "dep:lance-table", "dep:prost", "dep:object_store", "dep:arrow-array", "dep:chrono", "dep:arrow-json", "dep:arrow-schema", "dep:async-stream", "dep:url"]
 # Read-only SQL query endpoint backed by an embedded DuckDB engine.
 # Off by default so `cargo install omni-stream` / crates.io builds skip the
 # heavy bundled C++ build; CI enables it per-platform (PyPI wheels and
@@ -41,6 +41,8 @@ lance = { version = "13.0", default-features = false, optional = true }
 lance-file = { version = "13.0", default-features = false, optional = true }
 lance-encoding = { version = "13.0", default-features = false, optional = true }
 lance-io = { version = "13.0", default-features = false, optional = true }
+lance-table = { version = "13.0", default-features = false, optional = true }
+prost = { version = "0.14", optional = true }
 object_store = { version = "0.14", optional = true }
 arrow-array = { version = "58", optional = true }
 chrono = { version = "0.4", default-features = false, optional = true }
