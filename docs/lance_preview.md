@@ -59,11 +59,7 @@ lance_index_dir = "/var/lib/omni-lance-indexes"
 - 每次预览读取并校验索引，按需读取公共元数据、目标分片块和所选列。摘要只读取索引和公共元数据。所有读取共用同一请求预算，服务不生成索引、不缓存页面。
 - 快照路径、文件身份或修改时间变化后需重新建索引。新版本、未建索引的版本和 S3 存储沿用分块扫描，超限仍返回 HTTP 413。校验失败时拒绝使用损坏的索引。可在服务运行时重新执行命令。
 
-### Fragment Tree 只读预览（实验性）
-
-现有平铺表继续使用流式扫描或独立稀疏索引，无需转换。Fragment Tree 暂缓正式接入。压测对比、持续追加时的索引维护方案及后续接入条件见 [ADR 0002](adr/0002-lance-fragment-lookup.md)。
-
-分支保留了按 [Lance Fragment Tree 提案](https://lance.org/format/table/fragment_metadata/) 实现的只读原型。只有快照本身使用树形布局时，服务才按子树可见行数定位叶子并应用变更，读取摘要时跳过叶子。原型基于 Lance 13 的 protobuf 定义，支持内联根、外部根、同一数据集内的中间节点和 Lance v2 叶子。树形表无需另建稀疏索引。跨数据集引用、未知读取标记和 SDK 无法解码的格式暂不支持。
+数据集预览仅支持平铺式 Manifest。Fragment Tree 快照无法预览或建立独立稀疏索引。压测对比、持续追加时的索引维护方案及后续扩展条件见 [ADR 0002](adr/0002-lance-fragment-lookup.md)。
 
 ## 资源限制
 

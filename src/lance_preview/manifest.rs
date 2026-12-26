@@ -1,4 +1,4 @@
-//! Read manifests one protobuf field at a time. Only the fragments
+//! Read flat manifests one protobuf field at a time. Only the fragments
 //! intersecting this page are passed to Lance, with their original IDs intact.
 use std::{io, ops::Range, sync::Arc};
 
@@ -9,7 +9,6 @@ use lance_io::{
   utils::read_metadata_offset,
 };
 use lance_table::{
-  feature_flags::FLAG_FRAGMENT_TREE,
   format::{MAGIC, pb},
   io::commit::{CommitHandler, ConditionalPutCommitHandler},
 };
@@ -18,7 +17,7 @@ use prost::{Message, encoding};
 use tokio::io::{AsyncRead, AsyncReadExt};
 use tokio_util::io::StreamReader;
 
-use super::{sparse, store::DatasetStore, tree};
+use super::{sparse, store::DatasetStore};
 
 const BLOCK: usize = 64 << 10;
 const URI: &str = "memory:///dataset";
@@ -61,7 +60,7 @@ pub(super) struct Window {
 }
 
 impl Window {
-  pub(super) fn include(&mut self, rows: usize, range: &Range<usize>) -> Result<bool> {
+  fn include(&mut self, rows: usize, range: &Range<usize>) -> Result<bool> {
     let start = self.total;
     self.fragments += 1;
     self.total = start
@@ -86,7 +85,6 @@ pub(super) async fn open(
   store: Arc<DatasetStore>,
   version: Option<u64>,
   range: Range<usize>,
-  budget: usize,
 ) -> Result<(Dataset, Option<Window>)> {
   let storage = store.new_store(URI.parse()?, &Default::default()).await?;
   let base = Path::from("dataset");
@@ -122,12 +120,11 @@ pub(super) async fn open(
     } else {
       None
     };
-    let mut local = range.clone();
-    let ranges = if let Some(plan) = &plan {
-      local = local.start - plan.rows.start..local.end.saturating_sub(plan.rows.start);
-      plan.ranges.clone()
+    let (ranges, local) = if let Some(plan) = &plan {
+      let start = plan.rows.start;
+      (plan.ranges.clone(), range.start - start..range.end - start)
     } else {
-      [offset..end, 0..0, 0..0]
+      ([offset..end, 0..0, 0..0], range)
     };
     let len = ranges.iter().map(Range::len).sum::<usize>() - 4;
     let mut streams = Vec::with_capacity(3);
@@ -141,14 +138,9 @@ pub(super) async fn open(
     if input.read_u32_le().await? as usize != end - offset - 4 {
       return Err(Error::io("invalid Lance manifest length"));
     }
-    if let Some((mut page, mut bytes)) = select(&mut input, len, local, None).await? {
+    if let Some((mut page, bytes)) = select(&mut input, len, local, None).await? {
       if let Some(plan) = plan {
         plan.apply(&mut page).await?;
-      } else if page.fragments == 0 {
-        let manifest = pb::Manifest::decode(bytes.as_slice())?;
-        if manifest.fragment_tree.is_some() {
-          (page, bytes) = tree::resolve(&storage, manifest, range, budget).await?;
-        }
       }
       builder = builder.with_serialized_manifest(&bytes)?;
       window = Some(page);
@@ -174,8 +166,6 @@ pub(super) async fn select(
   let mut page = Window::default();
   let mut selected = Vec::new();
   let mut buf = vec![0; len.min(BLOCK)];
-  let mut tree = false;
-  let mut tree_flags = false;
   let mut filled = 0;
   while remaining > 0 {
     if filled == BLOCK {
@@ -201,21 +191,14 @@ pub(super) async fn select(
       };
       let bytes = &rest[..rest.len() - tail.len()];
       rest = tail;
-      if matches!(tag, 9 | 10) {
-        encoding::check_wire_type(encoding::WireType::Varint, wire)?;
-        tree_flags |= encoding::decode_varint(&mut &value[..])? & FLAG_FRAGMENT_TREE != 0;
-      }
+      // A non-flat manifest has no inline fragments. Never report it as empty.
       if tag == 22 {
-        if tree || page.fragments != 0 || index.is_some() {
-          return Err(Error::io("expected a single Lance fragment layout"));
-        }
-        tree = true;
+        return Err(Error::not_supported_source(
+          "only flat Lance manifests are supported".into(),
+        ));
       }
       // Manifest.fragments is repeated DataFragment (field 2).
       if tag == 2 {
-        if tree {
-          return Err(Error::io("mixed Lance fragment layouts"));
-        }
         encoding::check_wire_type(encoding::WireType::LengthDelimited, wire)?;
         let Some(rows) = FragmentRows::decode_length_delimited(value)?.count()? else {
           return Ok(None);
@@ -236,15 +219,24 @@ pub(super) async fn select(
     buf.copy_within(consumed..filled, 0);
     filled -= consumed;
   }
-  if tree_flags != tree {
-    return Err(Error::io("inconsistent Lance fragment tree flags"));
-  }
   Ok(Some((page, selected)))
 }
 
 #[cfg(test)]
 mod tests {
   use super::*;
+
+  #[tokio::test]
+  async fn non_flat_layout_is_not_an_empty_snapshot() {
+    let mut bytes = Vec::new();
+    encoding::bytes::encode(22, &Vec::new(), &mut bytes);
+    assert!(
+      select(&mut bytes.as_slice(), bytes.len(), 0..1, None)
+        .await
+        .is_err()
+    );
+    assert!(select(&mut &[][..], 0, 0..1, None).await.unwrap().is_some());
+  }
 
   #[tokio::test]
   async fn missing_counts_fall_back_but_corrupt_counts_and_truncation_fail() {

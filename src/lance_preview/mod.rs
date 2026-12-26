@@ -6,7 +6,6 @@ mod manifest;
 mod sparse;
 pub(crate) use sparse::build_index;
 mod store;
-mod tree;
 
 use crate::{config::LanceConfig, error::AppError, handlers::AppState, storage::StorageBackend};
 use arrow_schema::DataType;
@@ -180,29 +179,6 @@ fn projected(ty: &DataType) -> bool {
   }
 }
 
-async fn open_file(
-  store: lance_io::object_store::ObjectStore,
-  path: &object_store::path::Path,
-  size: u64,
-  budget: usize,
-) -> lance::Result<FileReader> {
-  let scheduler = ScanScheduler::new(Arc::new(store), SchedulerConfig::new(budget as u64));
-  let file = scheduler
-    .open_file(path, &CachedFileSize::new(size))
-    .await?;
-  FileReader::try_open(
-    file,
-    None,
-    Default::default(),
-    &lance::cache::LanceCache::no_cache(),
-    FileReaderOptions {
-      batch_size_bytes: Some(budget as u64),
-      ..Default::default()
-    },
-  )
-  .await
-}
-
 async fn page(
   backend: Arc<dyn StorageBackend>,
   root: &str,
@@ -258,10 +234,29 @@ async fn page(
       .new_store(virtual_uri, &Default::default())
       .await
       .map_err(read_error)?;
-    let path = object_store::path::Path::from("selected-file");
-    let reader = open_file(object_store, &path, meta.size, limits.max_decode_bytes)
+    let scheduler = ScanScheduler::new(
+      Arc::new(object_store),
+      SchedulerConfig::new(limits.max_decode_bytes as u64),
+    );
+    let file = scheduler
+      .open_file(
+        &object_store::path::Path::from("selected-file"),
+        &CachedFileSize::new(meta.size),
+      )
       .await
       .map_err(read_error)?;
+    let reader = FileReader::try_open(
+      file,
+      None,
+      Default::default(),
+      &lance::cache::LanceCache::no_cache(),
+      FileReaderOptions {
+        batch_size_bytes: Some(limits.max_decode_bytes as u64),
+        ..Default::default()
+      },
+    )
+    .await
+    .map_err(read_error)?;
     Source::File(reader)
   } else {
     if query.version.is_none() {
@@ -276,7 +271,7 @@ async fn page(
     } else {
       query.offset..end
     };
-    let opened = manifest::open(store.clone(), query.version, range, limits.max_decode_bytes).await;
+    let opened = manifest::open(store.clone(), query.version, range).await;
     if query.version.is_none() && opened.as_ref().is_err_and(|e| e.is_not_found()) {
       let versions = backend
         .list_files(&format!("{root}/_versions/"), None)
