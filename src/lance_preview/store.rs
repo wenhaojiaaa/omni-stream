@@ -19,28 +19,28 @@ use crate::{
   storage::{GetOptions as StorageGet, StorageBackend},
 };
 
-const REQUEST_BYTES: u64 = 32 << 20;
-
 #[derive(Clone)]
 pub(super) struct DatasetStore {
   backend: Arc<dyn StorageBackend>,
   root: String,
+  limit: u64,
   remaining: Arc<AtomicU64>,
   pub(super) read_limit_hit: Arc<AtomicBool>,
 }
 
 impl DatasetStore {
-  pub fn new(backend: Arc<dyn StorageBackend>, root: &str) -> Self {
+  pub fn new(backend: Arc<dyn StorageBackend>, root: &str, limit: u64) -> Self {
     Self {
       backend,
       root: root.to_owned(),
-      remaining: Arc::new(AtomicU64::new(REQUEST_BYTES)),
+      limit,
+      remaining: Arc::new(AtomicU64::new(limit)),
       read_limit_hit: Default::default(),
     }
   }
 
   pub fn bytes_requested(&self) -> u64 {
-    REQUEST_BYTES - self.remaining.load(Ordering::Relaxed)
+    self.limit - self.remaining.load(Ordering::Relaxed)
   }
 
   fn key(&self, path: &Path) -> Result<String> {

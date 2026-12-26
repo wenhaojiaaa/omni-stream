@@ -107,6 +107,12 @@ root_path = "/var/lib/omni-stream"  # required; absolute or ~-prefixed, no ".." 
 # max_height = 1080                # default; preserves aspect ratio
 # max_video_bitrate_kbps = 4000    # default; H.264 target/max bitrate
 
+# ---- Lance previews (requires the lance feature) -------------------------
+[lance]
+# max_read_bytes = 33554432        # 32 MiB of storage reads per request
+# max_decode_bytes = 4194304       # 4 MiB of live Rust allocations per Data worker
+# max_display_bytes = 4194304      # 4 MiB per Arrow batch and JSON page
+
 # ---- SQL query endpoint (DuckDB; needs a `--features duckdb` build) --------
 # POST /api/query runs read-only SQL (SELECT / DESCRIBE / EXPLAIN / etc.)
 # against the selected storage via an embedded DuckDB. COPY and all mutating

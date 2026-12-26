@@ -13,6 +13,7 @@ pub(super) const EXCEEDED: i32 = 75;
 static LIVE: OnceLock<Mutex<Live>> = OnceLock::new();
 #[derive(Default)]
 struct Live {
+  limit: usize,
   bytes: usize,
   pointers: HashSet<usize>,
 }
@@ -24,8 +25,13 @@ thread_local! {
   static BOOKKEEPING: Cell<bool> = const { Cell::new(false) };
 }
 
-pub(super) fn enable() {
-  LIVE.get_or_init(Default::default);
+pub(super) fn enable(limit: usize) {
+  LIVE.get_or_init(|| {
+    Mutex::new(Live {
+      limit,
+      ..Live::default()
+    })
+  });
 }
 
 pub(super) fn format_output<T>(f: impl FnOnce() -> T) -> T {
@@ -67,7 +73,7 @@ impl WorkerAllocator {
       busy.set(true);
       let Ok(mut live) = live.lock() else { stop() };
       // Bound the pointer table as well as the allocations it tracks.
-      if size > super::DISPLAY_BYTES - live.bytes || live.pointers.len() >= 65536 {
+      if size > live.limit - live.bytes || live.pointers.len() >= 65536 {
         stop();
       }
       if live.pointers.try_reserve(1).is_err() {

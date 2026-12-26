@@ -72,6 +72,8 @@ pub struct Config {
   #[serde(default)]
   pub transcoding: TranscodeConfig,
   #[serde(default)]
+  pub lance: LanceConfig,
+  #[serde(default)]
   pub sql: SqlConfig,
 }
 
@@ -416,6 +418,26 @@ impl Default for TranscodeConfig {
   }
 }
 
+/// Per-request limits for Lance previews, in bytes.
+#[derive(Debug, Clone, Copy, Deserialize)]
+#[cfg_attr(feature = "lance", derive(serde::Serialize))]
+#[serde(default)]
+pub struct LanceConfig {
+  pub max_read_bytes: u64,
+  pub max_decode_bytes: usize,
+  pub max_display_bytes: usize,
+}
+
+impl Default for LanceConfig {
+  fn default() -> Self {
+    Self {
+      max_read_bytes: 32 << 20,
+      max_decode_bytes: 4 << 20,
+      max_display_bytes: 4 << 20,
+    }
+  }
+}
+
 /// Settings for the DuckDB-backed `/api/query` endpoint. Only effective when
 /// the binary is built with `--features duckdb` AND `auth.enabled = true` —
 /// the endpoint executes arbitrary (read-mostly) SQL, so it never runs on an
@@ -557,6 +579,7 @@ impl Config {
       auth: AuthConfig::default(),
       thumbnails: ThumbConfig::default(),
       transcoding: TranscodeConfig::default(),
+      lance: LanceConfig::default(),
       sql: SqlConfig::default(),
     };
     cfg
@@ -728,6 +751,12 @@ impl Config {
     }
     if self.sql.convert_timeout_secs == 0 {
       bail!("sql.convert_timeout_secs must be greater than 0");
+    }
+    if self.lance.max_read_bytes == 0
+      || self.lance.max_decode_bytes == 0
+      || self.lance.max_display_bytes == 0
+    {
+      bail!("lance.max_read_bytes, max_decode_bytes and max_display_bytes must be greater than 0");
     }
     if self.transcoding.ffmpeg_path.trim().is_empty() {
       bail!("transcoding.ffmpeg_path must not be empty");
@@ -991,6 +1020,25 @@ local = { root_path = "/tmp" }
     let cfg = parse(raw);
     assert!(!cfg.auth.enabled);
     assert!(cfg.auth.token.is_none());
+  }
+
+  #[test]
+  fn lance_limits_are_independent() {
+    let mut cfg = parse(
+      r#"
+[lance]
+max_decode_bytes = 8388608
+[[storages]]
+name = "x"
+type = "local"
+local = { root_path = "/tmp" }
+"#,
+    );
+    assert_eq!(cfg.lance.max_read_bytes, 32 << 20);
+    assert_eq!(cfg.lance.max_decode_bytes, 8 << 20);
+    assert_eq!(cfg.lance.max_display_bytes, 4 << 20);
+    cfg.lance.max_read_bytes = 0;
+    assert!(cfg.validate().is_err());
   }
 
   #[test]

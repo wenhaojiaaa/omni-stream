@@ -468,6 +468,7 @@ mod tests {
       auth: Default::default(),
       thumbnails: Default::default(),
       transcoding: Default::default(),
+      lance: Default::default(),
       sql: SqlConfig::default(),
     }
   }

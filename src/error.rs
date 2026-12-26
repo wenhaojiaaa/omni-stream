@@ -22,7 +22,7 @@ pub enum AppError {
 
   #[cfg(feature = "lance")]
   #[error("{0}")]
-  LancePageTooLarge(&'static str),
+  LancePageTooLarge(String),
 
   #[error("invalid range: {0}")]
   InvalidRange(String),

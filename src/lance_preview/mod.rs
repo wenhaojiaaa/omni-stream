@@ -4,9 +4,10 @@ pub(crate) use worker::run_worker;
 mod decimal;
 mod store;
 
-use crate::{error::AppError, handlers::AppState, storage::StorageBackend};
+use crate::{config::LanceConfig, error::AppError, handlers::AppState, storage::StorageBackend};
 use arrow_schema::DataType;
 use axum::{
+  Extension,
   extract::{Path, Query, State},
   http::header,
   response::{IntoResponse, Response},
@@ -23,6 +24,7 @@ use lance_io::{
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
+  collections::HashSet,
   error::Error as _,
   io::{self, Write},
   sync::Arc,
@@ -31,24 +33,40 @@ use tokio::sync::Semaphore;
 
 static READERS: Semaphore = Semaphore::const_new(4);
 const PAGE_ROWS: usize = 20;
-const DISPLAY_BYTES: usize = 4 << 20;
-const DISPLAY_LIMIT: &str = "The preview exceeds the 4 MiB display limit.";
+
+fn over_limit(bytes: u64, kind: &str) -> AppError {
+  AppError::LancePageTooLarge(format!(
+    "The preview exceeds the {} {kind}.",
+    crate::human_bytes(bytes)
+  ))
+}
 
 // Arrow string escaping and vector formatting can expand a small binary
 // batch considerably. Enforce the byte cap while constructing either JSON
 // representation, including the schema.
-#[derive(Default)]
-struct PageBuffer(Vec<u8>);
+struct PageBuffer {
+  bytes: Vec<u8>,
+  limit: usize,
+}
+
+impl PageBuffer {
+  fn new(limit: usize) -> Self {
+    Self {
+      bytes: Vec::new(),
+      limit,
+    }
+  }
+}
 
 impl Write for PageBuffer {
   fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
-    if buf.len() > DISPLAY_BYTES - self.0.len() {
+    if buf.len() > self.limit - self.bytes.len() {
       return Err(io::Error::new(
         io::ErrorKind::FileTooLarge,
         "Lance page exceeds the display budget",
       ));
     }
-    self.0.extend_from_slice(buf);
+    self.bytes.extend_from_slice(buf);
     Ok(buf.len())
   }
   fn flush(&mut self) -> io::Result<()> {
@@ -81,14 +99,14 @@ struct Column {
   nullable: bool,
 }
 
-#[derive(Deserialize, Serialize)]
+#[derive(Default, Deserialize, Serialize)]
+#[serde(default)]
 pub struct PageQuery {
-  #[serde(default)]
   physical: bool,
-  #[serde(default)]
   schema_only: bool,
   storage: Option<String>,
-  #[serde(default)]
+  // A JSON array keeps commas and other punctuation in field names unambiguous.
+  columns: Option<String>,
   offset: usize,
   limit: Option<usize>,
   version: Option<u64>,
@@ -97,6 +115,7 @@ pub struct PageQuery {
 #[tracing::instrument(skip_all, fields(dataset = %key, offset = query.offset))]
 pub async fn handler(
   State(state): State<AppState>,
+  Extension(limits): Extension<LanceConfig>,
   Path(key): Path<String>,
   Query(query): Query<PageQuery>,
 ) -> Result<Response, AppError> {
@@ -106,9 +125,9 @@ pub async fn handler(
     .await
     .map_err(|_| AppError::Busy("Lance previews are busy".into()))?;
   if query.schema_only {
-    page_response(entry.backend.clone(), &key, query).await
+    page_response(entry.backend.clone(), &key, query, limits).await
   } else {
-    worker::request(&entry.config, &key, &query).await
+    worker::request(&entry.config, &key, &query, limits).await
   }
 }
 
@@ -116,17 +135,18 @@ async fn page_response(
   backend: Arc<dyn StorageBackend>,
   key: &str,
   query: PageQuery,
+  limits: LanceConfig,
 ) -> Result<Response, AppError> {
-  let page = page(backend, key, query).await?;
-  let mut output = PageBuffer::default();
+  let page = page(backend, key, query, limits).await?;
+  let mut output = PageBuffer::new(limits.max_display_bytes);
   budget::format_output(|| serde_json::to_writer(&mut output, &page)).map_err(|e| {
     if e.io_error_kind() == Some(io::ErrorKind::FileTooLarge) {
-      AppError::LancePageTooLarge(DISPLAY_LIMIT)
+      over_limit(limits.max_display_bytes as u64, "display limit")
     } else {
       AppError::Unsupported(e.to_string())
     }
   })?;
-  Ok(([(header::CONTENT_TYPE, "application/json")], output.0).into_response())
+  Ok(([(header::CONTENT_TYPE, "application/json")], output.bytes).into_response())
 }
 
 fn dataset_error(error: lance::Error) -> AppError {
@@ -161,6 +181,7 @@ async fn page(
   backend: Arc<dyn StorageBackend>,
   root: &str,
   query: PageQuery,
+  limits: LanceConfig,
 ) -> Result<DatasetPage, AppError> {
   let root = root.trim_end_matches('/');
   if !root.to_ascii_lowercase().ends_with(".lance")
@@ -179,13 +200,17 @@ async fn page(
     Dataset(Box<lance::Dataset>),
     File(FileReader),
   }
-  let store = Arc::new(store::DatasetStore::new(backend.clone(), root));
+  let store = Arc::new(store::DatasetStore::new(
+    backend.clone(),
+    root,
+    limits.max_read_bytes,
+  ));
   let read_error = |error| {
     if store
       .read_limit_hit
       .load(std::sync::atomic::Ordering::Relaxed)
     {
-      AppError::LancePageTooLarge("Reading this preview exceeds the 32 MiB storage read limit.")
+      over_limit(limits.max_read_bytes, "storage read limit")
     } else {
       dataset_error(error)
     }
@@ -206,7 +231,10 @@ async fn page(
       .new_store(virtual_uri, &Default::default())
       .await
       .map_err(read_error)?;
-    let scheduler = ScanScheduler::new(Arc::new(object_store), SchedulerConfig::new(4 << 20));
+    let scheduler = ScanScheduler::new(
+      Arc::new(object_store),
+      SchedulerConfig::new(limits.max_decode_bytes as u64),
+    );
     let file = scheduler
       .open_file(
         &object_store::path::Path::from("selected-file"),
@@ -220,7 +248,7 @@ async fn page(
       Default::default(),
       &lance::cache::LanceCache::no_cache(),
       FileReaderOptions {
-        batch_size_bytes: Some(DISPLAY_BYTES as u64),
+        batch_size_bytes: Some(limits.max_decode_bytes as u64),
         ..Default::default()
       },
     )
@@ -306,6 +334,17 @@ async fn page(
   }
   let mut projection = schema.clone();
   projection.fields.retain(|f| projected(&f.data_type()));
+  if let Some(raw) = query.columns {
+    let names: HashSet<String> = serde_json::from_str(&raw)
+      .map_err(|_| AppError::Unsupported("columns must be a JSON array of field names".into()))?;
+    projection.fields.retain(|f| names.contains(&f.name));
+    if names.is_empty() || projection.fields.len() != names.len() {
+      return Err(AppError::Unsupported(
+        "select one or more previewable columns".into(),
+      ));
+    }
+    result.columns.retain(|c| names.contains(&c.name));
+  }
   let range = query.offset..query.offset.saturating_add(limit).min(total);
   let mut rows: Vec<Value> = if range.is_empty() || projection.fields.is_empty() {
     vec![json!({}); range.len()]
@@ -345,23 +384,23 @@ async fn page(
     };
     let mut writer: arrow_json::ArrayWriter<_> = arrow_json::WriterBuilder::new()
       .with_encoder_factory(Arc::new(decimal::DecimalStrings))
-      .build(PageBuffer::default());
+      .build(PageBuffer::new(limits.max_display_bytes));
     let write_error = |e: arrow_schema::ArrowError| match e {
       arrow_schema::ArrowError::IoError(_, cause)
         if cause.kind() == io::ErrorKind::FileTooLarge =>
       {
-        AppError::LancePageTooLarge(DISPLAY_LIMIT)
+        over_limit(limits.max_display_bytes as u64, "display limit")
       }
       other => AppError::Unsupported(other.to_string()),
     };
     while let Some(batch) = batches.try_next().await? {
-      if batch.get_array_memory_size() > DISPLAY_BYTES {
-        return Err(AppError::LancePageTooLarge(DISPLAY_LIMIT));
+      if batch.get_array_memory_size() > limits.max_display_bytes {
+        return Err(over_limit(limits.max_display_bytes as u64, "display limit"));
       }
       budget::format_output(|| writer.write(&batch)).map_err(write_error)?;
     }
     budget::format_output(|| writer.finish()).map_err(write_error)?;
-    budget::format_output(|| serde_json::from_slice(&writer.into_inner().0))
+    budget::format_output(|| serde_json::from_slice(&writer.into_inner().bytes))
       .map_err(|e| AppError::Backend(e.to_string()))?
   };
   for row in &mut rows {
@@ -439,15 +478,14 @@ mod tests {
       .await
       .unwrap();
     let storage = Arc::new(LocalFsBackend::new(dir.path(), false, true));
+    let limits = LanceConfig::default();
     let query = PageQuery {
-      physical: false,
-      schema_only: false,
-      storage: None,
       offset: 1,
       limit: Some(20),
       version: Some(1),
+      ..Default::default()
     };
-    let result = page(storage.clone(), "fixture.lance/", query)
+    let result = page(storage.clone(), "fixture.lance/", query, limits)
       .await
       .unwrap();
     assert!(result.columns[1].omitted);
@@ -459,12 +497,8 @@ mod tests {
     );
     ds.delete("id = 1").await.unwrap();
     let query = |physical| PageQuery {
-      storage: None,
-      offset: 0,
-      limit: None,
-      version: None,
       physical,
-      schema_only: false,
+      ..Default::default()
     };
     for (key, physical) in [("fixture.lance", false), (file.as_str(), true)] {
       let metadata = page(
@@ -474,6 +508,7 @@ mod tests {
           schema_only: true,
           ..query(physical)
         },
+        limits,
       )
       .await
       .unwrap();
@@ -481,14 +516,29 @@ mod tests {
       assert_eq!(metadata.file_size.is_some(), physical);
       assert_eq!(metadata.fragments, (!physical).then_some(1));
       assert!(metadata.columns[1].nullable);
+      for columns in ["[]", r#"["payload"]"#, r#"["id","missing"]"#, "bad"] {
+        let result = page(
+          storage.clone(),
+          key,
+          PageQuery {
+            columns: Some(columns.into()),
+            ..query(physical)
+          },
+          limits,
+        )
+        .await;
+        assert!(matches!(result, Err(AppError::Unsupported(_))));
+      }
     }
-    let snapshot = page(storage.clone(), "fixture.lance", query(false))
+    let snapshot = page(storage.clone(), "fixture.lance", query(false), limits)
       .await
       .unwrap();
     assert_eq!(snapshot.total, 1);
     assert_eq!(snapshot.version, Some(2));
     assert_eq!(snapshot.rows, result.rows);
-    let physical = page(storage.clone(), &file, query(true)).await.unwrap();
+    let physical = page(storage.clone(), &file, query(true), limits)
+      .await
+      .unwrap();
     assert_eq!(physical.total, 2);
     assert!(physical.version.is_none());
     assert!(physical.file_format.is_some());
@@ -499,7 +549,7 @@ mod tests {
     tokio::fs::copy(dir.path().join(&file), dir.path().join("single.lance"))
       .await
       .unwrap();
-    let single = page(storage.clone(), "single.lance", query(true))
+    let single = page(storage.clone(), "single.lance", query(true), limits)
       .await
       .unwrap();
     assert_eq!(single.rows, physical.rows);
@@ -507,7 +557,7 @@ mod tests {
     tokio::fs::remove_file(dir.path().join(&file))
       .await
       .unwrap();
-    let missing_file = page(storage.clone(), &file, query(true))
+    let missing_file = page(storage.clone(), &file, query(true), limits)
       .await
       .err()
       .unwrap();
@@ -515,7 +565,7 @@ mod tests {
       missing_file.into_response().status(),
       axum::http::StatusCode::NOT_FOUND
     );
-    let broken_dataset = page(storage, "fixture.lance", query(false))
+    let broken_dataset = page(storage, "fixture.lance", query(false), limits)
       .await
       .err()
       .unwrap();

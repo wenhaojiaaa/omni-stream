@@ -227,7 +227,7 @@ async fn main() -> anyhow::Result<()> {
   #[cfg(feature = "lance")]
   let app = app.route(
     "/api/lance/{*key}",
-    get(lance_preview::handler).layer(catalog_timeout),
+    get(lance_preview::handler).layer((catalog_timeout, axum::Extension(cfg.lance))),
   );
 
   // `/api/query` is a read-only surface: SELECT / DESCRIBE / EXPLAIN / etc.
