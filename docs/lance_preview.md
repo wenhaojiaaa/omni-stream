@@ -61,7 +61,9 @@ lance_index_dir = "/var/lib/omni-lance-indexes"
 
 ### Fragment Tree 只读预览（实验性）
 
-对于按 [Lance Fragment Tree 提案](https://lance.org/format/table/fragment_metadata/) 编码的版本，服务根据根和子节点的可见行数定位叶子，按序应用变更并校验计数。支持内联根、外部根、同一数据集内的中间节点和 Lance v2 叶子。摘要跳过叶子。既有平铺表无需转换，树形表无需另建稀疏索引。此路径按 Lance 13 的 protobuf 定义实现，不支持跨数据集引用、未知读取标记和 SDK 无法解码的格式。
+现有平铺表继续使用流式扫描或独立稀疏索引，无需转换。Fragment Tree 暂缓正式接入。压测对比、持续追加时的索引维护方案及后续接入条件见 [ADR 0002](adr/0002-lance-fragment-lookup.md)。
+
+分支保留了按 [Lance Fragment Tree 提案](https://lance.org/format/table/fragment_metadata/) 实现的只读原型。只有快照本身使用树形布局时，服务才按子树可见行数定位叶子并应用变更，读取摘要时跳过叶子。原型基于 Lance 13 的 protobuf 定义，支持内联根、外部根、同一数据集内的中间节点和 Lance v2 叶子。树形表无需另建稀疏索引。跨数据集引用、未知读取标记和 SDK 无法解码的格式暂不支持。
 
 ## 资源限制
 
