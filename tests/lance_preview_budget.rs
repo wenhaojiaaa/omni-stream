@@ -4,6 +4,7 @@ use arrow_array::{RecordBatch, RecordBatchIterator, StringArray};
 use arrow_schema::{DataType, Field, Schema};
 use lance::{Dataset, dataset::WriteParams};
 use lance_file::version::LanceFileVersion;
+use lance_table::{format::Manifest, io::commit::write_manifest_file_to_path};
 use serde_json::json;
 use std::{collections::HashMap, path::Path, process::Stdio, sync::Arc};
 use tokio::{io::AsyncWriteExt, process::Command};
@@ -108,10 +109,15 @@ async fn compressed_rows_are_rejected_during_decode_in_both_readers() {
   }
 }
 
+async fn replace_manifest(ds: &Dataset, manifest: &mut Manifest) {
+  let store = ds.object_store(None).await.unwrap();
+  write_manifest_file_to_path(&store, manifest, None, &ds.manifest_location().path, None)
+    .await
+    .unwrap();
+}
+
 #[tokio::test]
 async fn large_manifest_pages_keep_logical_offsets_and_the_original_snapshot() {
-  use lance_table::io::commit::write_manifest_file_to_path;
-
   let root = tempfile::tempdir().unwrap();
   let key = "large.lance";
   let batch = RecordBatch::try_from_iter([
@@ -137,16 +143,7 @@ async fn large_manifest_pages_keep_logical_offsets_and_the_original_snapshot() {
     fragment
   }));
   manifest.update_max_fragment_id();
-  let store = ds.object_store(None).await.unwrap();
-  write_manifest_file_to_path(
-    &store,
-    &mut manifest,
-    None,
-    &ds.manifest_location().path,
-    None,
-  )
-  .await
-  .unwrap();
+  replace_manifest(&ds, &mut manifest).await;
 
   for (offset, rows) in [
     (1, json!([{"":"c"}, {"":"a"}, {"":"b"}])),
@@ -162,5 +159,44 @@ async fn large_manifest_pages_keep_logical_offsets_and_the_original_snapshot() {
     assert_eq!(page["version"], 2);
     assert_eq!(page["offset"], offset);
     assert_eq!(page["rows"], rows);
+  }
+}
+
+#[tokio::test]
+async fn legacy_snapshots_count_physical_rows_before_selecting_fragments() {
+  let root = tempfile::tempdir().unwrap();
+  let key = "legacy.lance";
+  let batch = RecordBatch::try_from_iter([(
+    "name",
+    Arc::new(StringArray::from(vec!["a", "b", "c", "d", "e", "f"])) as _,
+  )])
+  .unwrap();
+  let schema = batch.schema();
+  let ds = Dataset::write(
+    RecordBatchIterator::new([Ok(batch)], schema),
+    root.path().join(key).to_str().unwrap(),
+    Some(WriteParams {
+      max_rows_per_file: 3,
+      ..Default::default()
+    }),
+  )
+  .await
+  .unwrap();
+  let mut manifest = ds.manifest().clone();
+  assert_eq!(manifest.fragments.len(), 2);
+  // Early writers could undercount a fragment even when the count was nonzero.
+  manifest.writer_version = None;
+  Arc::make_mut(&mut manifest.fragments)[0].physical_rows = Some(2);
+  for size in [0, 64 << 10] {
+    manifest
+      .table_metadata
+      .insert("note".into(), "x".repeat(size));
+    replace_manifest(&ds, &mut manifest).await;
+    let schema = page(preview(root.path(), key, json!({"schema_only":true})).await);
+    assert_eq!(schema["total"], 6);
+    let query = json!({"version":1, "offset":2, "limit":2});
+    let data = page(preview(root.path(), key, query).await);
+    assert_eq!(data["total"], 6);
+    assert_eq!(data["rows"], json!([{"name":"c"},{"name":"d"}]));
   }
 }

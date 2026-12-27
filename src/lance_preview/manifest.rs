@@ -1,16 +1,18 @@
-//! Read flat manifests one protobuf field at a time. Only the fragments
-//! intersecting this page are passed to Lance, with their original IDs intact.
+//! Stream large flat manifests, retaining the original IDs of fragments on this page.
 use std::{io, ops::Range, sync::Arc};
 
 use futures::TryStreamExt;
 use lance::{Dataset, Error, Result, dataset::builder::DatasetBuilder, session::Session};
 use lance_io::{
-  object_store::{ObjectStoreProvider, ObjectStoreRegistry},
+  object_store::{ObjectStore, ObjectStoreProvider, ObjectStoreRegistry},
   utils::read_metadata_offset,
 };
 use lance_table::{
-  format::{MAGIC, pb},
-  io::commit::{CommitHandler, ConditionalPutCommitHandler},
+  format::{IndexMetadata, MAGIC, Manifest, Transaction, pb},
+  io::commit::{
+    CommitError, CommitHandler, ConditionalPutCommitHandler, ManifestLocation,
+    ManifestNamingScheme, ManifestWriter,
+  },
 };
 use object_store::path::Path;
 use prost::{Message, encoding};
@@ -20,7 +22,48 @@ use tokio_util::io::StreamReader;
 use super::store::DatasetStore;
 
 const BLOCK: usize = 64 << 10;
+const MAX_HEADER: usize = 5 + 10; // Protobuf key and length varints.
 const URI: &str = "memory:///dataset";
+
+// Field numbers from lance-table's table.proto.
+const FRAGMENT: u32 = 2;
+const SCHEMA_METADATA: u32 = 5;
+const WRITER_VERSION: u32 = 13;
+const TABLE_METADATA: u32 = 19;
+const FRAGMENT_TREE: u32 = 22;
+
+// The SDK resolves the location even for a serialized manifest. Bind this
+// read-only request to the exact snapshot we just opened, without another HEAD.
+#[derive(Debug)]
+struct Snapshot(ManifestLocation);
+
+#[async_trait::async_trait]
+impl CommitHandler for Snapshot {
+  async fn resolve_version_location(
+    &self,
+    base: &Path,
+    version: u64,
+    _: &dyn object_store::ObjectStore,
+  ) -> Result<ManifestLocation> {
+    if base.as_ref() != "dataset" || version != self.0.version {
+      return Err(Error::io("Lance snapshot version mismatch"));
+    }
+    Ok(self.0.clone())
+  }
+
+  async fn commit(
+    &self,
+    _: &mut Manifest,
+    _: Option<Vec<IndexMetadata>>,
+    _: &Path,
+    _: &ObjectStore,
+    _: ManifestWriter,
+    _: ManifestNamingScheme,
+    _: Option<Transaction>,
+  ) -> std::result::Result<ManifestLocation, CommitError> {
+    Err(Error::io("read-only Lance preview").into())
+  }
+}
 
 // Project only the two DataFragment fields needed for logical offsets. Prost
 // skips paths, column maps and inline row IDs without allocating them.
@@ -59,6 +102,7 @@ pub(super) struct Window {
   pub start: usize,
   skipped: usize,
   incomplete: bool,
+  has_writer: bool,
 }
 
 impl Window {
@@ -113,14 +157,9 @@ pub(super) async fn open(
         .await?
     }
   };
-  let registry = Arc::new(ObjectStoreRegistry::empty());
-  registry.insert("memory", store);
-  let builder = DatasetBuilder::from_uri(URI)
-    .with_session(Arc::new(Session::new(0, 2 << 20, registry)))
-    .with_version(location.version);
   let reader = storage.open(&location.path).await?;
   let size = match location.size {
-    Some(size) => size as usize,
+    Some(size) => usize::try_from(size).map_err(|_| Error::io("Lance manifest too large"))?,
     None => reader.size().await?,
   };
   if size < 20 {
@@ -132,27 +171,49 @@ pub(super) async fn open(
     .get_range(if whole { 0..size } else { end..size })
     .await?;
   let offset = offset(&tail, end)?;
-  let (mut page, bytes) = if whole {
-    read(&mut &tail[offset..end], end - offset, range).await?
+  let registry = Arc::new(ObjectStoreRegistry::empty());
+  registry.insert("memory", store);
+  let builder = DatasetBuilder::from_uri(URI)
+    .with_session(Arc::new(Session::new(0, 2 << 20, registry)))
+    .with_version(location.version)
+    .with_commit_handler(Arc::new(Snapshot(location)));
+
+  let (builder, window) = if whole {
+    // Borrow the original message. Lance handles row counts and deletions.
+    let mut bytes = tail
+      .get(offset..end)
+      .ok_or_else(|| Error::io("truncated Lance manifest"))?;
+    check_length(bytes.read_u32_le().await?, end - offset - 4)?;
+    validate(bytes)?;
+    (builder.with_serialized_manifest(bytes)?, None)
   } else {
     let stream = reader
       .get_range_stream(offset..end)
       .await?
       .map_err(io::Error::other);
     let mut input = StreamReader::new(stream);
-    read(&mut input, end - offset, range).await?
+    let len = end - offset - 4;
+    check_length(input.read_u32_le().await?, len)?;
+    let (window, bytes) = select(&mut input, len, range).await?;
+    // Legacy writers can record incorrect non-zero row counts. Writer version
+    // can follow fragments on the wire, so decide only after the full scan.
+    if window.has_writer {
+      (builder.with_serialized_manifest(&bytes)?, Some(window))
+    } else {
+      (builder, None)
+    }
   };
-  let builder = builder.with_serialized_manifest(&bytes)?;
-  drop(bytes);
   let ds = builder.load().await?;
-  if ds.manifest().version != location.version {
-    return Err(Error::io("Lance snapshot version mismatch"));
-  }
   if !ds.manifest().base_paths.is_empty() {
     return Err(Error::not_supported_source(
       "external Lance base paths".into(),
     ));
   }
+  let mut page = window.unwrap_or_else(|| Window {
+    fragments: ds.manifest().fragments.len(),
+    incomplete: true,
+    ..Default::default()
+  });
   if page.incomplete {
     page.total = page
       .skipped
@@ -162,57 +223,54 @@ pub(super) async fn open(
   Ok((ds, page))
 }
 
-async fn read(
-  input: &mut (impl AsyncRead + Unpin),
-  len: usize,
-  range: Range<usize>,
-) -> Result<(Window, Vec<u8>)> {
-  if input.read_u32_le().await? as usize != len - 4 {
+fn check_length(actual: u32, expected: usize) -> Result<()> {
+  if actual as usize != expected {
     return Err(Error::io("invalid Lance manifest length"));
   }
-  select(input, len - 4, range).await
+  Ok(())
 }
 
-fn field_key(bytes: &mut &[u8]) -> Result<(u32, encoding::WireType)> {
-  let key = encoding::decode_key(bytes)?;
-  if key.0 == 22 {
+// Decode a field header without requiring its whole payload in memory.
+fn header(mut bytes: &[u8]) -> Result<(u32, usize, usize)> {
+  let len = bytes.len();
+  let (tag, wire) = encoding::decode_key(&mut bytes)?;
+  if tag == FRAGMENT_TREE {
     return Err(Error::not_supported_source(
       "only flat Lance manifests are supported".into(),
     ));
   }
-  Ok(key)
-}
-
-// Preview needs the field definitions (including their metadata), but neither
-// top-level schema_metadata nor table_metadata, regardless of entry size.
-fn skip_field(tag: u32) -> bool {
-  matches!(tag, 5 | 19)
-}
-
-// A length-delimited field can span multiple blocks.
-async fn extend_field(
-  input: &mut (impl AsyncRead + Unpin),
-  buf: &mut Vec<u8>,
-  remaining: &mut usize,
-) -> Result<usize> {
-  let mut rest = buf.as_slice();
-  let (tag, wire) = field_key(&mut rest)?;
-  encoding::check_wire_type(encoding::WireType::LengthDelimited, wire)?;
-  let size = prost::decode_length_delimiter(&mut rest)?;
-  let extra = size
-    .checked_sub(rest.len())
-    .filter(|n| *n > 0 && *n <= *remaining)
-    .ok_or_else(|| Error::io("invalid Lance field length"))?;
-  if skip_field(tag) {
-    let n = tokio::io::copy(&mut input.take(extra as u64), &mut tokio::io::sink()).await?;
-    if n != extra as u64 {
-      return Err(Error::io("truncated Lance field"));
-    }
-    *remaining -= extra;
-    return Ok(0);
+  if matches!(
+    tag,
+    FRAGMENT | WRITER_VERSION | SCHEMA_METADATA | TABLE_METADATA
+  ) {
+    encoding::check_wire_type(encoding::WireType::LengthDelimited, wire)?;
   }
-  buf.resize(BLOCK + extra, 0);
-  Ok(BLOCK)
+  let size = if wire == encoding::WireType::LengthDelimited {
+    prost::decode_length_delimiter(&mut bytes)?
+  } else {
+    encoding::skip_field(wire, tag, &mut bytes, Default::default())?;
+    0
+  };
+  Ok((tag, len - bytes.len(), size))
+}
+
+// Validate counts before Lance computes offsets, without copying the message.
+fn validate(mut bytes: &[u8]) -> Result<()> {
+  let mut rows = 0usize;
+  while !bytes.is_empty() {
+    let (tag, prefix, size) = header(bytes)?;
+    let (value, rest) = bytes[prefix..]
+      .split_at_checked(size)
+      .ok_or_else(|| Error::io("truncated Lance field"))?;
+    if tag == FRAGMENT {
+      let count = FragmentRows::decode(value)?.count()?.unwrap_or_default();
+      rows = rows
+        .checked_add(count)
+        .ok_or_else(|| Error::io("Lance row count overflow"))?;
+    }
+    bytes = rest;
+  }
+  Ok(())
 }
 
 async fn select(
@@ -223,46 +281,47 @@ async fn select(
   let mut page = Window::default();
   let mut selected = Vec::new();
   let mut buf = vec![0; remaining.min(BLOCK)];
-  let mut filled = 0;
-  while remaining > 0 {
-    if filled == BLOCK {
-      filled = extend_field(input, &mut buf, &mut remaining).await?;
+  let (mut start, mut end) = (0, 0);
+  while remaining > 0 || start < end {
+    if end - start < MAX_HEADER && remaining > 0 {
+      buf.copy_within(start..end, 0);
+      end -= start;
+      start = 0;
+      let n = remaining.min(BLOCK - end);
+      input.read_exact(&mut buf[end..end + n]).await?;
+      end += n;
+      remaining -= n;
     }
-    let count = remaining.min(buf.len() - filled);
-    input.read_exact(&mut buf[filled..filled + count]).await?;
-    remaining -= count;
-    filled += count;
-
-    let mut rest = &buf[..filled];
-    while !rest.is_empty() {
-      let mut tail = rest;
-      let field = field_key(&mut tail).and_then(|(tag, wire)| {
-        let value = tail;
-        encoding::skip_field(wire, tag, &mut tail, Default::default())?;
-        Ok((tag, wire, value))
-      });
-      let (tag, wire, value) = match field {
-        Ok(field) => field,
-        Err(_) if remaining > 0 => break,
-        Err(e) => return Err(e),
-      };
-      let bytes = &rest[..rest.len() - tail.len()];
-      rest = tail;
-      if skip_field(tag) {
-        continue;
-      }
-      if tag == 2 {
-        encoding::check_wire_type(encoding::WireType::LengthDelimited, wire)?;
-        if !page.include(FragmentRows::decode_length_delimited(value)?, &range)? {
-          continue;
-        }
-      }
-      selected.extend_from_slice(bytes);
+    let (tag, prefix, size) = header(&buf[start..end])?;
+    let value = start + prefix;
+    if size > end - value + remaining {
+      return Err(Error::io("truncated Lance field"));
     }
-    let consumed = filled - rest.len();
-    buf.copy_within(consumed..filled, 0);
-    filled -= consumed;
-    buf.truncate(BLOCK);
+    let next = value + size;
+    let extra = next.saturating_sub(end);
+    remaining -= extra;
+    // Table and schema metadata are not displayed. Skip even a multi-block
+    // entry without resizing the buffer. Field definitions retain their metadata.
+    if matches!(tag, SCHEMA_METADATA | TABLE_METADATA) {
+      if extra > 0
+        && tokio::io::copy(&mut input.take(extra as u64), &mut tokio::io::sink()).await?
+          != extra as u64
+      {
+        return Err(Error::io("truncated Lance field"));
+      }
+      start = next.min(end);
+      continue;
+    }
+    if extra > 0 {
+      buf.resize(next, 0);
+      input.read_exact(&mut buf[end..]).await?;
+      end = next;
+    }
+    page.has_writer |= tag == WRITER_VERSION;
+    if tag != FRAGMENT || page.include(FragmentRows::decode(&buf[value..next])?, &range)? {
+      selected.extend_from_slice(&buf[start..next]);
+    }
+    start = next;
   }
   Ok((page, selected))
 }
@@ -279,7 +338,7 @@ mod tests {
       let field = vec![1; size];
       encoding::bytes::encode(1, &field, &mut bytes);
       encoding::bytes::encode(1, &field, &mut expected);
-      for tag in [5, 19] {
+      for tag in [SCHEMA_METADATA, TABLE_METADATA] {
         encoding::bytes::encode(tag, &field, &mut bytes);
       }
     }
@@ -287,7 +346,9 @@ mod tests {
       .await
       .unwrap();
     assert_eq!(selected, expected);
+    assert!(validate(&bytes).is_ok());
     bytes.pop();
+    assert!(validate(&bytes).is_err());
     assert!(
       select(&mut bytes.as_slice(), bytes.len(), 0..0)
         .await
@@ -296,9 +357,18 @@ mod tests {
   }
 
   #[tokio::test]
+  async fn rejects_invalid_lengths_and_wire_types() {
+    for bytes in [&[0x12, 0x80][..], &[0x10, 1], &[0x12, 4, 0]] {
+      assert!(validate(bytes).is_err());
+      assert!(select(&mut &bytes[..], bytes.len(), 0..1).await.is_err());
+    }
+  }
+
+  #[tokio::test]
   async fn non_flat_layout_is_not_an_empty_snapshot() {
     let mut bytes = Vec::new();
-    encoding::bytes::encode(22, &Vec::new(), &mut bytes);
+    encoding::bytes::encode(FRAGMENT_TREE, &Vec::new(), &mut bytes);
+    assert!(validate(&bytes).is_err());
     assert!(
       select(&mut bytes.as_slice(), bytes.len(), 0..1)
         .await
@@ -318,6 +388,7 @@ mod tests {
       fragment.deletion_file.as_mut().unwrap().num_deleted_rows = deleted;
       let mut bytes = Vec::new();
       encoding::message::encode(2, &fragment, &mut bytes);
+      assert_eq!(validate(&bytes).is_ok(), deleted == 0);
       let result = select(&mut bytes.as_slice(), bytes.len(), 0..1).await;
       if deleted == 0 {
         assert!(result.unwrap().0.incomplete);
