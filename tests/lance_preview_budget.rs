@@ -8,12 +8,7 @@ use serde_json::json;
 use std::{collections::HashMap, path::Path, process::Stdio, sync::Arc};
 use tokio::{io::AsyncWriteExt, process::Command};
 
-async fn preview(
-  root: &Path,
-  key: &str,
-  physical: bool,
-  columns: Option<&str>,
-) -> std::process::Output {
+async fn preview(root: &Path, key: &str, query: serde_json::Value) -> std::process::Output {
   let mut child = Command::new(env!("CARGO_BIN_EXE_omni-stream"))
     .arg("lance-preview-worker")
     .env("TOKIO_WORKER_THREADS", "2")
@@ -26,7 +21,7 @@ async fn preview(
   let request = json!([
     {"name":"test","type":"local","local":{"root_path":root}},
     key,
-    {"physical":physical,"limit":1,"columns":columns}
+    query
   ]);
   let mut input = child.stdin.take().unwrap();
   input
@@ -35,6 +30,12 @@ async fn preview(
     .unwrap();
   drop(input);
   child.wait_with_output().await.unwrap()
+}
+
+fn page(output: std::process::Output) -> serde_json::Value {
+  assert!(output.status.success());
+  assert_eq!(&output.stdout[..2], &200_u16.to_be_bytes());
+  serde_json::from_slice(&output.stdout[2..]).unwrap()
 }
 
 #[tokio::test]
@@ -81,7 +82,7 @@ async fn compressed_rows_are_rejected_during_decode_in_both_readers() {
     );
     assert!(std::fs::metadata(root.path().join(&file)).unwrap().len() < 64 << 10);
     for (key, physical) in [(&key, false), (&file, true)] {
-      let output = preview(root.path(), key, physical, None).await;
+      let output = preview(root.path(), key, json!({"physical":physical,"limit":1})).await;
       if bytes > 48 {
         // The allocation guard exits before returning a decoded batch. The
         // later Arrow/JSON display checks would instead send a framed HTTP 413.
@@ -89,19 +90,77 @@ async fn compressed_rows_are_rejected_during_decode_in_both_readers() {
         assert!(output.stdout.is_empty());
         if columns == 2 {
           // Selecting one field must avoid decoding the other one.
-          let selected = preview(root.path(), key, physical, Some("[1]")).await;
-          assert!(selected.status.success());
-          assert_eq!(&selected.stdout[..2], &200_u16.to_be_bytes());
-          let page: serde_json::Value = serde_json::from_slice(&selected.stdout[2..]).unwrap();
+          let selected = preview(
+            root.path(),
+            key,
+            json!({"physical":physical,"limit":1,"columns":"[1]"}),
+          )
+          .await;
+          let page = page(selected);
           assert_eq!(page["columns"].as_array().unwrap().len(), 1);
           assert_eq!(page["rows"][0], json!({"text1": text}));
         }
       } else {
-        assert!(output.status.success());
-        assert_eq!(&output.stdout[..2], &200_u16.to_be_bytes());
-        let page: serde_json::Value = serde_json::from_slice(&output.stdout[2..]).unwrap();
+        let page = page(output);
         assert_eq!(page["rows"][0]["text0"], text);
       }
     }
+  }
+}
+
+#[tokio::test]
+async fn large_manifest_pages_keep_logical_offsets_and_the_original_snapshot() {
+  use lance_table::io::commit::write_manifest_file_to_path;
+
+  let root = tempfile::tempdir().unwrap();
+  let key = "large.lance";
+  let batch = RecordBatch::try_from_iter([
+    ("", Arc::new(StringArray::from(vec!["a", "b", "c"])) as _),
+    (
+      "name",
+      Arc::new(StringArray::from(vec!["x", "y", "z"])) as _,
+    ),
+  ])
+  .unwrap();
+  let schema = batch.schema();
+  let reader = RecordBatchIterator::new([Ok(batch)], schema);
+  let mut ds = Dataset::write(reader, root.path().join(key).to_str().unwrap(), None)
+    .await
+    .unwrap();
+  // Reuse the same file in 25,000 fragments. Only the first has a deletion.
+  let original = ds.manifest().fragments[0].clone();
+  ds.delete("name = 'y'").await.unwrap();
+  let mut manifest = ds.manifest().clone();
+  Arc::make_mut(&mut manifest.fragments).extend((1..25_000).map(|id| {
+    let mut fragment = original.clone();
+    fragment.id = id;
+    fragment
+  }));
+  manifest.update_max_fragment_id();
+  let store = ds.object_store(None).await.unwrap();
+  write_manifest_file_to_path(
+    &store,
+    &mut manifest,
+    None,
+    &ds.manifest_location().path,
+    None,
+  )
+  .await
+  .unwrap();
+
+  for (offset, rows) in [
+    (1, json!([{"":"c"}, {"":"a"}, {"":"b"}])),
+    (57_001, json!([{"":"c"}, {"":"a"}, {"":"b"}])),
+    (74_998, json!([{"":"c"}])),
+    (74_999, json!([])),
+  ] {
+    let query = json!({"version":2, "offset":offset, "limit":3, "columns":"[0]"});
+    let output = preview(root.path(), key, query).await;
+    let page = page(output);
+    assert_eq!(page["total"], 74_999);
+    assert_eq!(page["fragments"], 25_000);
+    assert_eq!(page["version"], 2);
+    assert_eq!(page["offset"], offset);
+    assert_eq!(page["rows"], rows);
   }
 }
